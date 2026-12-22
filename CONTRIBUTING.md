@@ -7,25 +7,41 @@ reports, documentation fixes, detector rules, and code.
 ## Quick start
 
 1. Fork the repository and clone your fork.
-2. Create a virtual environment and install in editable mode:
+2. Create a virtual environment and install the editable package + dev toolchain:
    ```bash
-   python3 -m venv --clear .venv
+   uv venv --seed --clear .venv
+   uv pip install --python .venv/bin/python -e . --group dev
    source .venv/bin/activate
-   python -m pip install -e ".[anthropic]"
    ```
+   *(Or with stdlib `venv` + `pip`: `python3 -m venv --clear .venv && source .venv/bin/activate && python -m pip install -e . pre-commit coverage build twine mypy ruff`.)*
 3. Install the pre-commit hooks (one-time):
    ```bash
-   python -m pip install pre-commit
    pre-commit install
    pre-commit run --all-files   # establishes a clean baseline
    ```
 4. Run the local quality gates:
    ```bash
    make check
+   make lint
+   make types
    ```
 5. Make your change on a topic branch.
 6. Sign off your commits — see [DCO](#developer-certificate-of-origin-dco).
 7. Open a pull request against `main`.
+
+## Scope, forks, and automated submissions
+
+Upstream Semia keeps its core small, vendor-neutral, and zero-dependency:
+
+- **Forks are warmly encouraged for custom features**: If you want to add a
+  vendor-specific LLM relay preset, organization-specific Datalog rules, or
+  bespoke platform integrations, we encourage maintaining them in a fork (most
+  OpenAI- or Anthropic-compatible endpoints already work out of the box via
+  `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL`).
+- **No automated AI-agent spam**: Unverified mass-filed AI scanner issue dumps
+  (bundling unrelated items or pasting raw harness output) and promotional
+  third-party provider/link PRs will be closed without review. Human-verified,
+  focused bug reports and rule improvements are always welcome.
 
 ## Developer Certificate of Origin (DCO)
 
@@ -51,10 +67,11 @@ combination of Apache-2.0 + DCO is sufficient.
 
 ## Code style
 
-- Python 3.11+; CI also runs against 3.12.
-- Format and lint with `ruff` (run automatically via pre-commit).
-- Keep root project runtime dependencies at zero where possible. New runtime
-  dependencies in `semia-core` or `semia-cli` need a written justification
+- Python 3.11+; CI runs against Python 3.11, 3.12, and 3.13 across Linux, macOS, and Windows.
+- Format and lint with `ruff` (`make lint`, also run automatically via pre-commit).
+- Type-check with `mypy` (`make types`, enforced in CI).
+- Keep root project runtime dependencies at zero (`dependencies = []`). New runtime
+  dependencies in `semia-core` or `semia-cli` need a strong written justification
   in the PR description.
 - Public APIs should have type hints.
 - Tests use stdlib `unittest`; pytest is not used.
@@ -76,8 +93,10 @@ so we rely on the pre-commit hook (and its repo-wide
 ## Tests
 
 ```bash
-make check          # compile + tests + manifest validation
-make build          # package metadata check
+make check          # compile + tests + manifest & plugin skill validation
+make lint           # ruff check + ruff format --check
+make types          # mypy across semia-core, semia-cli, and build_backend
+make build          # wheel + sdist build, twine check, and sdist allowlist check
 make release-check  # full pre-release gate
 ```
 

@@ -9,9 +9,9 @@ HTTP providers honor ``--model``, ``--base-url`` and the matching env-var
 auth (``OPENAI_API_KEY`` / ``ANTHROPIC_API_KEY``):
 
 - :data:`~.llm_config.PROVIDER_RESPONSES` — OpenAI Responses API, streamed
-  via Server-Sent Events.
-- :data:`~.llm_config.PROVIDER_ANTHROPIC` — Anthropic Messages API, also
-  streamed via SSE.
+  via Server-Sent Events (automatic prefix caching on static leading prefix).
+- :data:`~.llm_config.PROVIDER_ANTHROPIC` — Anthropic Messages API, streamed
+  via SSE with ephemeral prompt caching across refinement rounds.
 
 CLI providers only honor ``--model``; auth is inherited from the host CLI's
 config:
@@ -29,10 +29,11 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 from urllib import error, request
@@ -52,6 +53,13 @@ from .llm_config import (
     timeout_seconds,
 )
 
+CACHE_BOUNDARY_MARKER = "<!-- semia:cache-boundary -->"
+_XML_BLOCK_RE = re.compile(r"<(sdl|patch)>\s*(.*?)\s*</\1>", re.DOTALL | re.IGNORECASE)
+
+
+def _strip_cache_boundary(prompt: str) -> str:
+    return prompt.replace(f"\n{CACHE_BOUNDARY_MARKER}\n", "\n").replace(CACHE_BOUNDARY_MARKER, "")
+
 
 def call_provider(
     root: Path,
@@ -64,8 +72,9 @@ def call_provider(
     load_dotenv()
     if config.provider == PROVIDER_RESPONSES:
         base_url = default_base_url(config.base_url, PROVIDER_RESPONSES) or ""
+        clean_prompt = _strip_cache_boundary(prompt)
         return _run_with_retries(
-            lambda: _run_responses(prompt, config.model, base_url),
+            lambda: _run_responses(clean_prompt, config.model, base_url),
             settings.provider_retries,
         )
     if config.provider == PROVIDER_ANTHROPIC:
@@ -74,14 +83,15 @@ def call_provider(
             lambda: _run_anthropic_messages(prompt, config.model, base_url),
             settings.provider_retries,
         )
+    clean_prompt = _strip_cache_boundary(prompt)
     if config.provider == PROVIDER_CODEX:
         return _run_with_retries(
-            lambda: _run_codex(root, prompt, config.model),
+            lambda: _run_codex(root, clean_prompt, config.model),
             settings.provider_retries,
         )
     if config.provider == PROVIDER_CLAUDE:
         return _run_with_retries(
-            lambda: _run_claude(root, prompt, config.model or DEFAULT_MODEL_CLAUDE),
+            lambda: _run_claude(root, clean_prompt, config.model or DEFAULT_MODEL_CLAUDE),
             settings.provider_retries,
         )
     raise LlmSynthesisConfigError(f"unsupported synthesis provider: {config.provider!r}")
@@ -91,9 +101,11 @@ _FACT_FENCE_TAGS = {"datalog", "souffle", "prolog", "text", "dl", "facts", "sdl"
 
 
 def extract_facts(text: str) -> str:
-    """Pull a Datalog program out of an LLM response.
+    """Pull a Datalog program or patch out of an LLM response.
 
     Strategy:
+      0. If an explicit ``<sdl>...</sdl>`` or ``<patch>...</patch>`` block is
+         present, unwrap the last matching block first.
       1. If a fenced block is tagged with a recognized fact language
          (``datalog``, ``souffle``, ``prolog``, ``text``, ``dl``, ``facts``,
          ``sdl``), prefer the first such block.
@@ -101,13 +113,13 @@ def extract_facts(text: str) -> str:
          like Datalog facts (end in ``.``).
       3. Else fall back to the first non-empty fenced block.
       4. If there are no fences at all, return the stripped text as-is.
-
-    Tag-looking first lines (single token, no period) are dropped from any
-    block — so a stray ```bash`` ``` fence does not poison the candidate with a
-    literal ``bash`` line.
     """
 
     stripped = text.strip()
+    xml_matches = list(_XML_BLOCK_RE.finditer(stripped))
+    if xml_matches:
+        stripped = xml_matches[-1].group(2).strip()
+
     if "```" not in stripped:
         return stripped
 
@@ -139,14 +151,21 @@ def extract_facts(text: str) -> str:
     return preferred or factish or fallback or stripped
 
 
+def detect_response_tag(text: str) -> str | None:
+    """Return ``'sdl'`` or ``'patch'`` if the response used explicit XML framing."""
+
+    matches = list(_XML_BLOCK_RE.finditer(text))
+    if not matches:
+        return None
+    return matches[-1].group(1).lower()
+
+
 def _run_with_retries(call: Callable[[], str], max_retries: int) -> str:
     last_error: Exception | None = None
     for attempt in range(max_retries + 1):
         try:
             return call()
         except LlmSynthesisConfigError:
-            # Configuration errors (missing API key, unknown provider, missing
-            # CLI binary) will not be fixed by retrying — surface immediately.
             raise
         except LlmSynthesisError as exc:
             last_error = exc
@@ -161,16 +180,12 @@ def _run_with_retries(call: Callable[[], str], max_retries: int) -> str:
 # ---------------------------------------------------------------------------
 
 
-_OPENAI_REASONING_PREFIXES: tuple[str, ...] = ("gpt-5", "o1", "o3", "o4")
+_OPENAI_REASONING_PREFIXES: tuple[str, ...] = ("gpt-5", "gpt-6", "o1", "o3", "o4")
 
 
 def _openai_supports_temperature(model: str) -> bool:
-    """OpenAI reasoning families (gpt-5*, o1*, o3*, o4*) reject ``temperature``.
+    """OpenAI reasoning families (gpt-5*, gpt-6*, o1*, o3*, o4*) reject ``temperature``."""
 
-    The Responses API returns HTTP 400 ``"'temperature' is not supported with
-    this model"`` if the field is present on those families. Older chat
-    models (gpt-4*, gpt-3.5*) still accept it.
-    """
     name = model.lower()
     return not any(name.startswith(prefix) for prefix in _OPENAI_REASONING_PREFIXES)
 
@@ -187,13 +202,6 @@ def _run_responses(prompt: str, model: str | None, base_url: str) -> str:
         "text": {"format": {"type": "text"}},
         "stream": True,
     }
-    # Determinism: send ``temperature=0`` for models that accept it. Reasoning
-    # families (gpt-5*, o1*, o3*, o4*) reject the parameter entirely so we
-    # omit it for them. Override either direction with
-    # ``SEMIA_OPENAI_TEMPERATURE``:
-    #   unset    → auto (heuristic above)
-    #   ""       → force omit (legacy opt-out path)
-    #   "<num>"  → force send that value
     env_value = os.environ.get("SEMIA_OPENAI_TEMPERATURE")
     if env_value is None:
         if _openai_supports_temperature(model):
@@ -265,6 +273,24 @@ def _extract_responses_text(payload: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _anthropic_user_content(prompt: str) -> str | list[dict[str, Any]]:
+    if os.environ.get("SEMIA_ANTHROPIC_CACHE") == "0":
+        return _strip_cache_boundary(prompt)
+    if CACHE_BOUNDARY_MARKER not in prompt:
+        return prompt
+    prefix, suffix = prompt.split(CACHE_BOUNDARY_MARKER, 1)
+    blocks: list[dict[str, Any]] = [
+        {
+            "type": "text",
+            "text": prefix.rstrip(),
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
+    if suffix.strip():
+        blocks.append({"type": "text", "text": suffix.lstrip("\n")})
+    return blocks
+
+
 def _run_anthropic_messages(prompt: str, model: str | None, base_url: str) -> str:
     if not model:
         raise LlmSynthesisConfigError("anthropic provider requires a model name")
@@ -286,14 +312,15 @@ def _run_anthropic_messages(prompt: str, model: str | None, base_url: str) -> st
         headers["Authorization"] = f"Bearer {auth_token}"
     payload: dict[str, Any] = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [{"role": "user", "content": _anthropic_user_content(prompt)}],
         "max_tokens": _env_int("SEMIA_ANTHROPIC_MAX_TOKENS", 16384),
         "stream": True,
-        "temperature": 0,
     }
     thinking_budget = _env_int("SEMIA_ANTHROPIC_THINKING_BUDGET", 0)
     if thinking_budget > 0:
         payload["thinking"] = {"type": "enabled", "budget_tokens": thinking_budget}
+    else:
+        payload["temperature"] = 0
     req = request.Request(
         f"{base_url}/v1/messages",
         data=json.dumps(payload).encode("utf-8"),
@@ -358,45 +385,34 @@ def _run_codex(root: Path, prompt: str, model: str | None) -> str:
     codex = shutil.which("codex")
     if codex is None:
         raise LlmSynthesisConfigError("codex provider selected, but `codex` was not found on PATH")
-    output = root / ".semia_codex_synthesis.txt"
-    # If a prior run left this file behind, remove it so a failed codex call
-    # cannot make us return the previous run's output.
-    output.unlink(missing_ok=True)
+    output_path = root / ".semia_codex_synthesis.txt"
     cmd = [
         codex,
         "exec",
         "--skip-git-repo-check",
         "--sandbox",
         "read-only",
-        "--cd",
-        str(root),
+        "--color",
+        "never",
         "--output-last-message",
-        str(output),
+        str(output_path),
     ]
     if model:
         cmd.extend(["--model", model])
     cmd.append("-")
     try:
-        _run_subprocess(cmd, prompt)
-        if not output.exists():
-            raise LlmSynthesisError("codex did not write a final synthesis message")
-        return output.read_text(encoding="utf-8")
+        completed = _run_subprocess(cmd, stdin=prompt, cwd=root)
+        if output_path.exists():
+            return output_path.read_text(encoding="utf-8")
+        return completed.stdout
     finally:
-        output.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            output_path.unlink()
 
 
 # ---------------------------------------------------------------------------
 # Claude Code CLI (subprocess)
 # ---------------------------------------------------------------------------
-
-
-# Empty string disables every tool in Claude Code's current CLI surface.
-# Synthesis runs on hostile skill content; if a future Claude Code release
-# changes ``--tools`` parsing so the empty value no longer means "no tools",
-# the synthesizer could be steered into invoking tools on attacker-controlled
-# input. The runtime test in tests/cli/test_llm_adapter.py pins this command
-# shape — keep it green.
-_CLAUDE_NO_TOOLS_ARG = ""
 
 
 def _run_claude(root: Path, prompt: str, model: str | None) -> str:
@@ -408,55 +424,32 @@ def _run_claude(root: Path, prompt: str, model: str | None) -> str:
     cmd = [
         claude,
         "--print",
-        "--permission-mode",
-        "dontAsk",
+        "--output-format",
+        "text",
         "--tools",
-        _CLAUDE_NO_TOOLS_ARG,
+        "",
+        "--no-session-persistence",
     ]
     if model:
         cmd.extend(["--model", model])
-    # Pass the prompt via stdin: ``--tools`` is variadic and would otherwise
-    # consume a trailing positional prompt argument.
-    result = _run_subprocess(cmd, prompt, cwd=root, env=_provider_env())
-    if not result.stdout.strip():
-        detail = result.stderr.strip() or "Claude Code returned an empty synthesis response"
-        raise LlmSynthesisError(detail)
-    return result.stdout
+    completed = _run_subprocess(cmd, stdin=prompt, cwd=root)
+    return completed.stdout
 
 
-def _provider_env() -> dict[str, str]:
-    """Inherit the parent env and forward SEMIA_*_ aliases to the canonical
-    names Claude Code reads. Lets users keep Semia keys distinct from the
-    host CLI's keys when they want to.
-    """
-
-    env = os.environ.copy()
-    aliases = {
-        "ANTHROPIC_API_KEY": ("SEMIA_ANTHROPIC_API_KEY",),
-        "ANTHROPIC_AUTH_TOKEN": ("SEMIA_ANTHROPIC_AUTH_TOKEN",),
-        "ANTHROPIC_BASE_URL": ("SEMIA_ANTHROPIC_BASE_URL",),
-        "ANTHROPIC_MODEL": ("SEMIA_ANTHROPIC_MODEL", "SEMIA_LLM_MODEL"),
-        "OPENAI_API_KEY": ("SEMIA_OPENAI_API_KEY",),
-        "OPENAI_BASE_URL": ("SEMIA_OPENAI_BASE_URL",),
-    }
-    for target, source_names in aliases.items():
-        if env.get(target):
-            continue
-        for source_name in source_names:
-            if env.get(source_name):
-                env[target] = env[source_name]
-                break
-    return env
+# ---------------------------------------------------------------------------
+# Shared subprocess + SSE helpers
+# ---------------------------------------------------------------------------
 
 
 def _run_subprocess(
     cmd: list[str],
-    stdin: str | None,
+    *,
+    stdin: str,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     try:
-        result = subprocess.run(
+        completed = subprocess.run(
             cmd,
             input=stdin,
             cwd=str(cwd) if cwd else None,
@@ -467,61 +460,48 @@ def _run_subprocess(
             timeout=timeout_seconds(),
         )
     except subprocess.TimeoutExpired as exc:
-        raise LlmSynthesisError(
-            f"provider command timed out after {timeout_seconds()} seconds"
-        ) from exc
+        raise LlmSynthesisError(f"provider command timed out: {' '.join(cmd)}") from exc
     except OSError as exc:
-        raise LlmSynthesisError(str(exc)) from exc
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip()
-        raise LlmSynthesisError(f"provider command failed ({result.returncode}): {detail}")
-    return result
+        raise LlmSynthesisError(f"failed to run provider command: {exc}") from exc
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or completed.stdout.strip() or "no error output"
+        raise LlmSynthesisError(f"provider command failed ({completed.returncode}): {detail}")
+    return completed
 
 
-# ---------------------------------------------------------------------------
-# Shared SSE machinery
-# ---------------------------------------------------------------------------
-
-
-def _iter_response_lines(response: Any):
-    buf = bytearray()
+def _iter_response_lines(response: Any) -> Iterable[str]:
+    buffer = ""
     while True:
-        chunk = response.read(65536)
+        chunk = response.read(4096)
         if not chunk:
-            break
-        buf.extend(chunk)
-        start = 0
-        while True:
-            idx = buf.find(b"\n", start)
-            if idx == -1:
-                break
-            yield buf[start:idx].decode("utf-8", errors="replace").rstrip("\r")
-            start = idx + 1
-        if start:
-            del buf[:start]
-    if buf:
-        yield buf.decode("utf-8", errors="replace").rstrip("\r")
+            if buffer:
+                yield buffer
+            return
+        buffer += chunk.decode("utf-8", errors="replace")
+        while "\n" in buffer:
+            line, buffer = buffer.split("\n", 1)
+            yield line.rstrip("\r")
 
 
-def _iter_sse_events(lines):
-    event_type = ""
+def _iter_sse_events(lines: Iterable[str]) -> Iterable[tuple[str, str]]:
+    event_type = "message"
     data_lines: list[str] = []
     for line in lines:
+        if not line:
+            if data_lines:
+                yield event_type, "\n".join(data_lines)
+            event_type = "message"
+            data_lines = []
+            continue
         if line.startswith("event:"):
             event_type = line[len("event:") :].strip()
         elif line.startswith("data:"):
             data_lines.append(line[len("data:") :].strip())
-        elif line == "":
-            if data_lines:
-                yield event_type, "\n".join(data_lines)
-            event_type = ""
-            data_lines = []
     if data_lines:
         yield event_type, "\n".join(data_lines)
 
 
 def _first_env(*names: str) -> str | None:
-    load_dotenv()
     for name in names:
         value = os.environ.get(name)
         if value:

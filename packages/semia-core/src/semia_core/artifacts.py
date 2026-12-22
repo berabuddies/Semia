@@ -126,7 +126,7 @@ class Fact:
 
 @dataclass(frozen=True)
 class FactProgram:
-    """Parsed SDL candidate split into detector core and evidence sidecars."""
+    """Parsed SDL candidate split into detector core, citations, and sidecars."""
 
     source: str
     includes: tuple[str, ...]
@@ -136,6 +136,9 @@ class FactProgram:
     evidence_unit_facts: tuple[Fact, ...]
     unknown_facts: tuple[Fact, ...]
     preprocessor_directives: tuple[str, ...] = ()
+    citations: tuple[tuple[int, str], ...] = ()
+    fact_citations: tuple[tuple[Fact, tuple[str, ...]], ...] = ()
+    review_directives: tuple[tuple[int, str], ...] = ()
 
     @property
     def all_facts(self) -> tuple[Fact, ...]:
@@ -155,6 +158,31 @@ class FactProgram:
         lines.extend(fact.render() for fact in self.core_facts)
         return "\n".join(lines) + ("\n" if lines else "")
 
+    def citations_for_fact(self, target: Fact) -> tuple[str, ...]:
+        for fact, quotes in self.fact_citations:
+            if fact.signature == target.signature:
+                return quotes
+        return ()
+
+    def citations_by_atom(self) -> dict[str, tuple[str, ...]]:
+        bucket: dict[str, list[str]] = {}
+        for fact, quotes in self.fact_citations:
+            if not fact.args or not quotes:
+                continue
+            atom = fact.args[0]
+            existing = bucket.setdefault(atom, [])
+            for q in quotes:
+                if q and q not in existing:
+                    existing.append(q)
+        for fact in self.evidence_text_facts:
+            if len(fact.args) >= 2:
+                atom = fact.args[0]
+                quote = fact.args[-1]
+                existing = bucket.setdefault(atom, [])
+                if quote and quote not in existing:
+                    existing.append(quote)
+        return {atom: tuple(quotes) for atom, quotes in bucket.items()}
+
 
 @dataclass(frozen=True)
 class CheckIssue:
@@ -168,7 +196,7 @@ class CheckIssue:
 
 @dataclass(frozen=True)
 class CheckResult:
-    """Structural and evidence-sidecar validation result."""
+    """Structural and citation-grounding validation result."""
 
     issues: tuple[CheckIssue, ...]
     program_valid: bool
@@ -185,7 +213,7 @@ class CheckResult:
 
 @dataclass(frozen=True)
 class EvidenceAlignment:
-    """Best prepared unit match for one raw evidence-text fact."""
+    """Best prepared unit match for one citation or evidence-text fact."""
 
     fact: Fact
     evidence_text: str

@@ -18,7 +18,7 @@ minimum_pre_commit_version: "3.5.0"
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v5.0.0
+    rev: v6.0.0
     hooks:
       - id: trailing-whitespace
         exclude: ^tests/fixtures/
@@ -40,21 +40,21 @@ repos:
         exclude: ^tests/fixtures/
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.7.4
+    rev: v0.17.8
     hooks:
       # `tests/fixtures/` must be excluded at the pre-commit layer: several
       # skill fixtures carry their own `pyproject.toml`, which ruff treats
       # as a nested project root — bypassing the `extend-exclude` in our
       # top-level pyproject.toml. Filtering paths before they reach ruff
       # avoids that switch entirely.
-      - id: ruff
+      - id: ruff-check
         args: ["--fix", "--exit-non-zero-on-fix"]
         exclude: ^tests/fixtures/
       - id: ruff-format
         exclude: ^tests/fixtures/
 
   - repo: https://github.com/gitleaks/gitleaks
-    rev: v8.21.2
+    rev: v8.30.1
     hooks:
       - id: gitleaks
 

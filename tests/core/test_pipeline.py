@@ -42,14 +42,10 @@ _SKILL_MD = "# Demo Skill\n\n- Read a local file.\n- Send no network traffic.\n"
 _WORKED_EXAMPLE_SKILL_MD = "# Demo Skill\n\nthe only action: read a file.\n"
 
 _VALID_V2_FACTS = """#include "rules/sdl/skill_dl_static_analysis.dl"
-skill("demo").
-skill_evidence_text("demo", "Demo Skill").
-action("act", "demo").
-action_evidence_text("act", "the only action").
+// Related text: the only action: read a file.
+action("act", "llm").
 call("c", "act").
-call_effect("c", "fs_read").
-call_evidence_text("c", "read a file").
-call_effect_evidence_text("c", "fs_read", "read a file").
+effect("c", "fs_read").
 """
 
 
@@ -134,8 +130,8 @@ class ExtractBaselineTests(unittest.TestCase):
             result = extract_baseline(run_dir)
             facts_text = (run_dir / ARTIFACT_SYNTHESIZED_FACTS).read_text(encoding="utf-8")
 
-            self.assertIn("skill(", facts_text)
-            self.assertIn("skill_evidence_text(", facts_text)
+            self.assertIn("action(", facts_text)
+            self.assertIn("// Related text:", facts_text)
             self.assertEqual(result["status"], "baseline_synthesized")
 
     def test_extract_baseline_sets_manifest_mode(self) -> None:
@@ -163,7 +159,7 @@ class ExtractBaselineTests(unittest.TestCase):
             extract_baseline(run_dir)
 
             facts_text = (run_dir / ARTIFACT_SYNTHESIZED_FACTS).read_text(encoding="utf-8")
-            self.assertIn("skill_doc_claim(", facts_text)
+            self.assertIn("claim(", facts_text)
 
     def test_extract_baseline_writes_include_directive(self) -> None:
         """The baseline output must include the SDL rules so strict check passes."""
@@ -230,7 +226,7 @@ class CheckFactsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             run_dir = self._prepare(Path(td))
             (run_dir / ARTIFACT_SYNTHESIZED_FACTS).write_text(
-                'skill("demo").\nskill_evidence_text("demo", "Demo Skill").\n',
+                '// Related text: Demo Skill\naction("act", "llm").\ncall("c", "act").\n',
                 encoding="utf-8",
             )
             result = check_facts(run_dir)
@@ -653,9 +649,8 @@ class HostileFenceAndProvenanceTests(unittest.TestCase):
 
             facts = (run_dir / ARTIFACT_SYNTHESIZED_FACTS).read_text(encoding="utf-8")
             facts += (
-                'skill_doc_claim("sk", "no_network").\n'
-                'skill_doc_claim_evidence_text("sk", "no_network", '
-                '"ZZZ_NOT_PRESENT_IN_PREPARED_SKILL_AT_ALL_xqxqxq").\n'
+                "// Related text: ZZZ_NOT_PRESENT_IN_PREPARED_SKILL_AT_ALL_xqxqxq\n"
+                'claim("no_network").\n'
             )
             (run_dir / ARTIFACT_SYNTHESIZED_FACTS).write_text(facts, encoding="utf-8")
 
@@ -679,11 +674,7 @@ class HostileFenceAndProvenanceTests(unittest.TestCase):
             _os.environ["SEMIA_EVIDENCE_TAINT_THRESHOLD"] = "0.95"
             try:
                 facts = (run_dir / ARTIFACT_SYNTHESIZED_FACTS).read_text(encoding="utf-8")
-                facts += (
-                    'skill_doc_claim("sk", "no_network").\n'
-                    'skill_doc_claim_evidence_text("sk", "no_network", '
-                    '"ZZZ_NOT_PRESENT_xqxqxq").\n'
-                )
+                facts += '// Related text: ZZZ_NOT_PRESENT_xqxqxq\nclaim("no_network").\n'
                 (run_dir / ARTIFACT_SYNTHESIZED_FACTS).write_text(facts, encoding="utf-8")
                 result = check_facts(run_dir)
                 self.assertFalse(result["program_valid"])

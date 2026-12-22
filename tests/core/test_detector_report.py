@@ -46,7 +46,7 @@ class DetectorReportTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as td:
                 facts = Path(td) / "facts.dl"
-                facts.write_text('skill("demo").\n', encoding="utf-8")
+                facts.write_text('action("demo", "llm").\n', encoding="utf-8")
                 result = run_detector(facts, Path(td) / "out")
         finally:
             for key, prev in (
@@ -69,7 +69,7 @@ class DetectorReportTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as td:
                 facts = Path(td) / "facts.dl"
-                facts.write_text('skill("demo").\n', encoding="utf-8")
+                facts.write_text('action("demo", "llm").\n', encoding="utf-8")
                 result = run_detector(facts, Path(td) / "out")
         finally:
             for key, prev in (
@@ -109,7 +109,7 @@ class DetectorReportTests(unittest.TestCase):
         evaluator.assert_called_once_with(facts, output_dir, timeout_seconds=7)
 
     def test_render_markdown_report(self) -> None:
-        check = check_program('skill("demo").\n')
+        check = check_program('action("demo", "llm").\ncall("c_demo", "demo").\n')
         markdown = render_markdown_report(
             AuditReport(title="Semia", source_id="demo", check_result=check)
         )
@@ -137,20 +137,13 @@ class DetectorReportTests(unittest.TestCase):
                 "\n".join(
                     [
                         '#include "rules/sdl/skill_dl_static_analysis.dl"',
-                        'skill("demo").',
-                        'skill_evidence_text("demo", "Demo").',
-                        'action("act", "demo").',
-                        'action_evidence_text("act", "Run a command from downloaded content").',
-                        'value("v_payload", "act", "untrusted").',
-                        'value_evidence_text("v_payload", "act", "downloaded content").',
+                        "// Related text: Run a command from downloaded content.",
+                        'action("act", "external").',
+                        'value("v_payload", "ordinary").',
+                        'data("act", "v_payload").',
                         'call("c_exec", "act").',
-                        'call_evidence_text("c_exec", "Run a command").',
-                        'call_effect("c_exec", "proc_exec").',
-                        'call_effect_evidence_text("c_exec", "proc_exec", "Run a command").',
-                        'call_input("c_exec", "v_payload").',
-                        'call_input_evidence_text("c_exec", "v_payload", "downloaded content").',
-                        'call_region_untrusted("c_exec").',
-                        'call_region_untrusted_evidence_text("c_exec", "downloaded content").',
+                        'effect("c_exec", "dynamic_exec").',
+                        'data("v_payload", "c_exec").',
                     ]
                 )
                 + "\n",

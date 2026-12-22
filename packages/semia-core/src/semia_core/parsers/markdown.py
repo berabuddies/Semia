@@ -244,9 +244,9 @@ def _build_tree(lines: list[str], line_offset: int = 1) -> tuple[MarkdownNode, .
             continue
 
         if _ATX_RE.match(line) is not None:
-            node = _consume_atx(line, idx + line_offset)
-            if node is not None:
-                nodes.append(node)
+            atx_node = _consume_atx(line, idx + line_offset)
+            if atx_node is not None:
+                nodes.append(atx_node)
             idx += 1
             continue
 
@@ -298,8 +298,9 @@ def _build_tree(lines: list[str], line_offset: int = 1) -> tuple[MarkdownNode, .
 
         # Paragraph or setext heading: capture exactly one text line, but if
         # the following line is a setext underline, fold it into a heading.
-        if idx + 1 < n and _SETEXT_RE.match(lines[idx + 1]) is not None:
-            bar = _SETEXT_RE.match(lines[idx + 1]).group("bar")
+        setext_match = _SETEXT_RE.match(lines[idx + 1]) if idx + 1 < n else None
+        if setext_match is not None:
+            bar = setext_match.group("bar")
             level = 1 if bar.startswith("=") else 2
             text = _strip_inline_markdown(stripped)
             if text:

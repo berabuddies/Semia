@@ -5,6 +5,37 @@ All notable changes to Semia are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Ported the ICSE 2027 Constraint-Guided Representation Synthesis (CGRS) loop,
+  Skill Description Language (SDL) schema, and 11-category Skill Behavior Graph
+  (SBG) Datalog detector suite (`scorer.py`, `<sdl>` / `<patch>` / `// NO_CHANGE`
+  incremental refinement, prompt-cache-ordered synthesis prompts, and native
+  negated-conjunction `!(A, B)` Datalog desugaring).
+- `make lint` target and `"ruff"` in `[dependency-groups].dev` so local `uv`
+  installs match CI and pre-commit out of the box.
+
+### Changed
+
+- Updated default synthesis models to `gpt-6.3-astra` (`responses` provider) and
+  `claude-opus-5-6` (`anthropic` and `claude` providers).
+- Refreshed `README.md` with ICSE 2027 evaluation benchmarks, per-skill cost
+  bounds, citation metadata, and fork/extension guidance.
+- Promoted `mypy` (`make types`) to a blocking CI check, expanded CI to test
+  Python 3.11–3.13, and updated GitHub Actions and pre-commit hook pins.
+
+### Fixed
+
+- `semia repair` (`apply_patch`) now enforces strict `SKILL.md` path containment
+  inside `patched/`, rejecting absolute paths, `..` traversal, symlinks, and
+  non-`SKILL.md` file creation, and wraps `SKILL.md` content in a per-request
+  hostile-input nonce fence inside `build_repair_prompt`.
+- `prepare.py` now strips leading UTF-8 BOMs (`utf-8-sig`) and dynamically sizes
+  outer CommonMark backtick fences so auxiliary files containing ` `````` `
+  cannot break out of inlined code blocks.
+
 ## [0.1.3] - 2026-05-27
 
 ### Fixed

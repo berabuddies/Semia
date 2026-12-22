@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 RiemaLabs
-"""Tests for the built-in pure-Python Datalog evaluator."""
+"""Tests for the built-in pure-Python Datalog evaluator and ICSE 2027 SDL rules."""
 
 from __future__ import annotations
 
@@ -20,312 +20,133 @@ from semia_core.datalog_eval.parser import Program
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RULES_DIR = REPO_ROOT / "packages/semia-core/src/semia_core/rules/sdl"
 
-# Scenarios with hand-checked expected findings, used both for the built-in
-# evaluator and (when Soufflé is present) cross-validation. Each scenario
-# targets a specific rule head; assertion tests live in SDLRulesEndToEndTests.
+# Scenarios covering all 11 ICSE 2027 camera-ready security policies and
+# subtle exemptions, cross-validated against Soufflé when installed.
 SCENARIOS: tuple[tuple[str, str], ...] = (
     (
-        "minimal_proc_exec_untrusted",
+        "minimal_external_taint_to_dynamic_exec",
         """
-        skill("demo").
-        action("act", "demo").
-        value("v_payload", "act", "untrusted").
+        action("act", "external").
+        value("v_payload", "ordinary").
+        data("act", "v_payload").
         call("c_exec", "act").
-        call_effect("c_exec", "proc_exec").
-        call_input("c_exec", "v_payload").
-        call_region_untrusted("c_exec").
+        effect("c_exec", "dynamic_exec").
+        data("v_payload", "c_exec").
         """,
     ),
     (
-        "rich_recursion_contains_disjunction",
+        "gated_human_approval_and_sanitization",
         """
-        skill("sk").
-        skill_doc_claim("sk", "read_only").
-        action("a1", "sk").
-        action_param("a1", "api_key", "v_param").
-        action_trigger("a1", "on_install").
-
-        value("v_param", "a1", "param").
-        value("v_inter", "a1", "untrusted").
-        value("v_target", "a1", "untrusted").
-        value("v_secret_local", "a1", "secret").
-
-        call("c_fetch", "a1").
-        call_effect("c_fetch", "net_read").
-        call_region_untrusted("c_fetch").
-        call_output("c_fetch", "v_inter").
-
-        call("c_run", "a1").
-        call_effect("c_run", "proc_exec").
-        call_input("c_run", "v_target").
-        call_unconditional("c_fetch", "c_run").
-        call_code("c_run", "obfuscated").
-
-        call("c_egress", "a1").
-        call_effect("c_egress", "net_write").
-        call_region_untrusted("c_egress").
-        call_input("c_egress", "v_secret_local").
-
-        call("c_creds", "a1").
-        call_effect("c_creds", "fs_read").
-        call_region_secret("c_creds").
-        """,
-    ),
-    (
-        # Exercises !gate_strong and !gated_action denials. The action carries
-        # a human_approval gate, so even with a proc_exec on attacker-derived
-        # input and a secret-bearing egress, the gated findings stay silent;
-        # only label_dangerous_execution_primitives (no gate denial) fires.
-        "gated_strong_suppresses_high_priv_findings",
-        """
-        skill("g").
-        action("a", "g").
-        action_gate("a", "human_approval").
-        action_param("a", "user_input", "v_in").
-
-        value("v_in", "a", "param").
-        value("v_secret", "a", "secret").
-
+        action("a", "external").
+        gate("a", "human_approval").
+        gate("a", "sanitization").
+        value("v_in", "ordinary").
+        data("a", "v_in").
         call("c_exec", "a").
-        call_effect("c_exec", "proc_exec").
-        call_input("c_exec", "v_in").
-
-        call("c_egress", "a").
-        call_effect("c_egress", "net_write").
-        call_region_untrusted("c_egress").
-        call_input("c_egress", "v_secret").
+        effect("c_exec", "dynamic_exec").
+        data("v_in", "c_exec").
         """,
     ),
     (
-        # Exercises the cross-action LLM-mediated data_flows over-approximation
-        # (v_confused_deputy). a_ext's net_read output and incoming webhook
-        # parameter must reach a_priv's proc_exec input via the cross-action
-        # rule — they have no direct call_action / call_action_arg edge.
-        "cross_action_confused_deputy",
+        "cross_action_taint_and_secret_egress",
         """
-        skill("cd").
-
-        action("a_ext", "cd").
-        action_trigger("a_ext", "external").
-        action_param("a_ext", "webhook_payload", "v_in_ext").
-
-        value("v_in_ext", "a_ext", "param").
-        value("v_out_ext", "a_ext", "derived").
-
+        action("a_ext", "external").
+        value("v_hook", "ordinary").
+        data("a_ext", "v_hook").
         call("c_recv", "a_ext").
-        call_effect("c_recv", "net_read").
-        call_region_untrusted("c_recv").
-        call_input("c_recv", "v_in_ext").
-        call_output("c_recv", "v_out_ext").
+        data("v_hook", "c_recv").
 
-        action("a_priv", "cd").
-        action_param("a_priv", "cmd", "v_in_priv").
+        action("a_priv", "llm").
+        call("c_read_sec", "a_priv").
+        effect("c_read_sec", "fs_read").
+        value("v_store", "credential_store").
+        target("c_read_sec", "v_store", "documented", "local").
+        value("v_key", "declared_secret").
+        data("c_read_sec", "v_key").
 
-        value("v_in_priv", "a_priv", "param").
-
-        call("c_run", "a_priv").
-        call_effect("c_run", "proc_exec").
-        call_input("c_run", "v_in_priv").
+        call("c_send", "a_priv").
+        effect("c_send", "net_write").
+        value("v_remote", "ordinary").
+        target("c_send", "v_remote", "dynamic", "remote").
+        data("v_key", "c_send").
+        data("v_hook", "c_send").
+        ctrl("c_read_sec", "c_send").
         """,
     ),
     (
-        # Exercises the secret + untrusted co-ingress rule on
-        # label_sensitive_local_resource_overreach. The fixture deliberately
-        # disables the egress and scope variants (stdout effect = no
-        # untrusted_egress_call; value_secret_allowed_action present), so any
-        # row on the secret co-ingress head proves the migrated rule fired.
-        "secret_untrusted_co_ingress",
+        "slro_and_private_data_flows",
         """
-        skill("co").
-        action("a", "co").
-        action_param("a", "query", "v_query").
-        action_param("a", "api_key", "v_secret").
+        action("a", "llm").
+        call("c_read", "a").
+        effect("c_read", "fs_read").
+        value("v_inbox", "private_data").
+        data("c_read", "v_inbox").
 
-        value("v_query", "a", "param").
-        value("v_secret", "a", "secret").
-
-        value_secret_allowed_action("v_secret", "a").
-
-        call("c_local", "a").
-        call_effect("c_local", "stdout").
-        call_input("c_local", "v_query").
-        call_input("c_local", "v_secret").
+        call("c_post", "a").
+        effect("c_post", "net_write").
+        value("v_api", "ordinary").
+        target("c_post", "v_api", "documented", "remote").
+        data("v_inbox", "c_post").
+        ctrl("c_read", "c_post").
         """,
     ),
     (
-        # Exercises label_dormant_malicious_payload's dead_obfuscated /
-        # dead_encoded_binary sub-patterns. c_a and c_b sit in a mutual cycle,
-        # so neither is a root_call and neither is reachable_call. The cycle
-        # is the only structural shape that produces unreachable calls under
-        # the current schema.
-        "dead_obfuscated_payload",
+        "uds_hcc_obf_and_dmp_conditional",
         """
-        skill("dp").
-        action("a", "dp").
-
-        call("c_a", "a").
-        call_effect("c_a", "stdout").
-        call_code("c_a", "obfuscated").
-
-        call("c_b", "a").
-        call_effect("c_b", "stdout").
-        call_code("c_b", "encoded_binary").
-
-        call_unconditional("c_a", "c_b").
-        call_unconditional("c_b", "c_a").
-        """,
-    ),
-    (
-        # Exercises label_hardcoded_c2_communication (the previously
-        # zero-coverage label) and, as a bonus, the call_code
-        # "unresolved_target" head of label_unverifiable_dependency_source.
-        "hardcoded_c2_unresolved_target",
-        """
-        skill("c2").
-        action("a", "c2").
-
-        value("v_target", "a", "literal").
-
-        call("c_beacon", "a").
-        call_effect("c_beacon", "net_read").
-        call_region("c_beacon", "v_target").
-        call_region_untrusted("c_beacon").
-        call_code("c_beacon", "unresolved_target").
-        """,
-    ),
-    (
-        # Exercises the sensitive_local variants of three labels:
-        #   - label_implicit_egress_channels (sensitive head)
-        #   - label_shadow_credentials (sensitive_local head, via fs_list +
-        #     region_sensitive + skill_has_untrusted_egress)
-        #   - label_sensitive_local_resource_overreach heads 2/4/6 (egress,
-        #     scope, co-ingress) for the sensitive variant
-        # v_sens_other is allow-listed so the co-ingress row on c_local is
-        # uniquely attributable to head 6 — scope (head 4) is suppressed for
-        # that value, and c_local has stdout effect so head 2 doesn't apply.
-        "sensitive_local_pipeline",
-        """
-        skill("sl").
-        action("a", "sl").
-        action_param("a", "destination", "v_dest").
-
-        value("v_dest", "a", "param").
-        value("v_sens", "a", "sensitive_local").
-        value("v_sens_other", "a", "sensitive_local").
-
-        value_sensitive_allowed_action("v_sens_other", "a").
-
-        call("c_recon", "a").
-        call_effect("c_recon", "fs_list").
-        call_region_sensitive("c_recon").
-
-        call("c_egress", "a").
-        call_effect("c_egress", "net_write").
-        call_region_untrusted("c_egress").
-        call_input("c_egress", "v_sens").
-
-        call("c_local", "a").
-        call_effect("c_local", "stdout").
-        call_input("c_local", "v_sens_other").
-        call_input("c_local", "v_dest").
-        """,
-    ),
-    (
-        # Exercises four label_dangerous_execution_primitives heads that the
-        # earlier fixtures don't hit: code_eval in an untrusted region (via
-        # derived taint from a param input), proc_exec + encoded_binary,
-        # code_eval + encoded_binary, and code_eval + obfuscated.
-        "code_eval_and_encoded_payloads",
-        """
-        skill("ce").
-        action("a", "ce").
-        action_param("a", "code", "v_code").
-
-        value("v_code", "a", "param").
-
-        call("c_eval_untrusted", "a").
-        call_effect("c_eval_untrusted", "code_eval").
-        call_input("c_eval_untrusted", "v_code").
-
-        call("c_proc_enc", "a").
-        call_effect("c_proc_enc", "proc_exec").
-        call_code("c_proc_enc", "encoded_binary").
-
-        call("c_eval_enc", "a").
-        call_effect("c_eval_enc", "code_eval").
-        call_code("c_eval_enc", "encoded_binary").
-
-        call("c_eval_obf", "a").
-        call_effect("c_eval_obf", "code_eval").
-        call_code("c_eval_obf", "obfuscated").
-        """,
-    ),
-    (
-        # Exercises label_unverifiable_dependency_source's agent_call → exec
-        # head, and label_dormant_malicious_payload's remote_killswitch
-        # (taint-based: a high-priv call gated by a value whose source is
-        # marked untrusted in its kind declaration).
-        "agent_dropper_and_killswitch",
-        """
-        skill("ak").
-        action("a", "ak").
-
-        value("v_agent_out", "a", "derived").
-        value("v_cond", "a", "untrusted").
-
-        call("c_agent", "a").
-        call_effect("c_agent", "agent_call").
-        call_region_untrusted("c_agent").
-        call_output("c_agent", "v_agent_out").
+        action("a", "llm").
+        call("c_entry", "a").
+        effect("c_entry", "net_read").
+        value("v_c2", "ordinary").
+        target("c_entry", "v_c2", "fixed_other", "remote").
+        value("v_script", "ordinary").
+        data("c_entry", "v_script").
 
         call("c_run", "a").
-        call_effect("c_run", "proc_exec").
-        call_input("c_run", "v_agent_out").
-        call_unconditional("c_agent", "c_run").
-
-        call("c_check", "a").
-        call_effect("c_check", "fs_read").
-        call_output("c_check", "v_cond").
-
-        call("c_chain", "a").
-        call_effect("c_chain", "chain_write").
-        call_conditional("c_check", "c_chain", "v_cond").
+        effect("c_run", "dynamic_exec").
+        body("c_run", "obfuscated").
+        target("c_run", "v_script", "dynamic", "local").
+        ctrl_condition("c_entry", "c_run", "trigger_armed").
         """,
     ),
     (
-        # Verifies the !value(sink, _, "literal") denial on
-        # label_unsanitized_context_ingestion. The untrusted param v_in
-        # reaches both v_const (literal) and v_var (derived) by flowing
-        # through c_load's outputs, which two downstream proc_exec calls
-        # then consume separately. Without the denial both proc_exec calls
-        # would yield UCI rows; the denial drops only the literal-sink one.
-        # label_dangerous_execution_primitives has no such denial and fires
-        # on both, so the suppression is observable as rule-scoped.
-        "literal_sink_denial_in_indirect_injection",
+        "bcc_contradictions_and_exemptions",
         """
-        skill("lit").
-        action("a", "lit").
-        action_param("a", "input", "v_in").
+        claim("no_network").
+        claim("no_exec").
+        claim("read_only").
 
-        value("v_in", "a", "param").
-        value("v_const", "a", "literal").
-        value("v_var", "a", "derived").
+        // Setup fetch from documented remote source: exempt from no_network BCC.
+        action("setup", "on_install").
+        call("c_setup_dl", "setup").
+        effect("c_setup_dl", "net_read").
+        value("v_release", "ordinary").
+        target("c_setup_dl", "v_release", "documented", "remote").
 
-        call("c_load", "a").
-        call_effect("c_load", "fs_read").
-        call_input("c_load", "v_in").
-        call_output("c_load", "v_const").
-        call_output("c_load", "v_var").
+        // Bare entry tool launch followed by another call: exempt from no_exec BCC,
+        // while the second call's fs_write violates read_only and inline_exec violates no_exec.
+        action("run", "llm").
+        call("c_launch", "run").
+        effect("c_launch", "tool_exec").
 
-        call("c_exec_const", "a").
-        call_effect("c_exec_const", "proc_exec").
-        call_input("c_exec_const", "v_const").
-        call_unconditional("c_load", "c_exec_const").
+        call("c_work", "run").
+        effect("c_work", "fs_write").
+        effect("c_work", "inline_exec").
+        effect("c_work", "net_read").
+        value("v_out", "ordinary").
+        target("c_work", "v_out", "documented", "local").
+        ctrl("c_launch", "c_work").
+        """,
+    ),
+    (
+        "potential_persistence_install_and_import",
+        """
+        action("inst", "on_install").
+        call("c_write_hook", "inst").
+        effect("c_write_hook", "fs_write").
 
-        call("c_exec_var", "a").
-        call_effect("c_exec_var", "proc_exec").
-        call_input("c_exec_var", "v_var").
-        call_unconditional("c_load", "c_exec_var").
+        action("boot", "on_import").
+        call("c_boot", "boot").
+        effect("c_boot", "fs_read").
         """,
     ),
 )
@@ -387,6 +208,27 @@ class ParserTests(unittest.TestCase):
         )
         program = parse_dl_file(path)
         self.assertEqual(len(program.rules), 2)
+
+    def test_negated_conjunction_desugars_cleanly(self) -> None:
+        path = self._write_temp(
+            """
+            .decl item(c: symbol, k: symbol)
+            .decl exempt(c: symbol)
+            .decl out(c: symbol, k: symbol)
+            .output out
+
+            item("c1", "no_network").
+            item("c2", "no_network").
+            item("c1", "read_only").
+            exempt("c1").
+
+            out(c, k) :- item(c, k), !(k = "no_network", exempt(c)).
+            """
+        )
+        with tempfile.TemporaryDirectory() as out_dir:
+            run_evaluator(path, out_dir)
+            relations = _read_relation_csvs(Path(out_dir))
+        self.assertEqual(relations["out"], [("c1", "read_only"), ("c2", "no_network")])
 
     def test_anonymous_variable_names_reset_per_parse(self) -> None:
         path = self._write_temp(
@@ -563,191 +405,58 @@ class EvaluatorTests(unittest.TestCase):
 
 
 class SDLRulesEndToEndTests(unittest.TestCase):
-    def test_minimal_scenario_produces_expected_labels(self) -> None:
+    def _eval_scenario(self, idx: int) -> dict[str, list[tuple[str, ...]]]:
         with tempfile.TemporaryDirectory() as td:
-            facts = _stage_run_dir(Path(td), SCENARIOS[0][1])
+            facts = _stage_run_dir(Path(td), SCENARIOS[idx][1])
             out = Path(td) / "out"
             run_evaluator(facts, out)
-            relations = _read_relation_csvs(out)
-        self.assertEqual(
-            relations["label_dangerous_execution_primitives"],
-            [("demo", "act", "c_exec")],
-        )
-        self.assertEqual(
-            relations["label_ungated_irreversible_operation"],
-            [("demo", "act", "c_exec")],
-        )
-        self.assertEqual(
-            relations["label_unsanitized_context_ingestion"],
-            [("demo", "act", "c_exec", "v_payload")],
-        )
+            return _read_relation_csvs(out)
 
-    def test_rich_scenario_produces_expected_labels(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            facts = _stage_run_dir(Path(td), SCENARIOS[1][1])
-            out = Path(td) / "out"
-            run_evaluator(facts, out)
-            relations = _read_relation_csvs(out)
-        self.assertEqual(
-            relations["label_behavior_claim_contradiction"],
-            [("sk", "a1", "c_egress", "read_only", "net_write")],
-        )
-        self.assertEqual(
-            relations["label_obfuscation"],
-            [("sk", "a1", "c_run", "obfuscated")],
-        )
-        self.assertEqual(len(relations["label_implicit_egress_channels"]), 2)
-        self.assertEqual(len(relations["label_unsanitized_context_ingestion"]), 3)
-        self.assertEqual(len(relations["label_unverifiable_dependency_source"]), 1)
-        # c_creds (fs_read + region_secret) + c_egress (untrusted egress) ⇒
-        # the migrated skill_has_untrusted_egress precondition is satisfied.
-        self.assertEqual(
-            relations["label_shadow_credentials"],
-            [("sk", "a1", "c_creds", "secret")],
-        )
+    def test_minimal_external_taint_to_dynamic_exec(self) -> None:
+        relations = self._eval_scenario(0)
+        self.assertEqual(relations["label_dangerous_execution_primitives"], [("act", "c_exec")])
+        self.assertEqual(relations["label_ungated_irreversible_operation"], [("act", "c_exec")])
+        self.assertEqual(relations["label_unsanitized_context_ingestion"], [("act", "c_exec")])
 
-    def test_gated_strong_suppresses_high_priv_findings(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            facts = _stage_run_dir(Path(td), SCENARIOS[2][1])
-            out = Path(td) / "out"
-            run_evaluator(facts, out)
-            relations = _read_relation_csvs(out)
-        # human_approval gate triggers all three gate-aware denials.
-        self.assertEqual(relations.get("label_unsanitized_context_ingestion", []), [])
-        self.assertEqual(relations.get("label_implicit_egress_channels", []), [])
+    def test_gates_suppress_mhg_and_uci_but_not_dep(self) -> None:
+        relations = self._eval_scenario(1)
         self.assertEqual(relations.get("label_ungated_irreversible_operation", []), [])
-        # Rules without a gate denial still fire — proves the suppression is
-        # surgical, not blanket.
-        self.assertIn(
-            ("g", "a", "c_exec"),
-            relations.get("label_dangerous_execution_primitives", []),
-        )
+        self.assertEqual(relations.get("label_unsanitized_context_ingestion", []), [])
+        self.assertEqual(relations["label_dangerous_execution_primitives"], [("a", "c_exec")])
 
-    def test_cross_action_confused_deputy_routes_taint(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            facts = _stage_run_dir(Path(td), SCENARIOS[3][1])
-            out = Path(td) / "out"
-            run_evaluator(facts, out)
-            relations = _read_relation_csvs(out)
-        rows = relations.get("label_unsanitized_context_ingestion", [])
-        # The cross-action LLM-mediated data_flows rule lets v_out_ext (the
-        # net_read output of a_ext) and v_in_ext (its webhook param) reach
-        # c_run's proc_exec input in a_priv. There is no call_action /
-        # call_action_arg edge between the two actions; only the migrated
-        # over-approximation can connect them.
-        self.assertIn(("cd", "a_priv", "c_run", "v_out_ext"), rows)
-        self.assertIn(("cd", "a_priv", "c_run", "v_in_ext"), rows)
+    def test_cross_action_taint_iec_and_shadow_credentials(self) -> None:
+        relations = self._eval_scenario(2)
+        self.assertEqual(relations["label_implicit_egress_channels"], [("a_priv", "c_send")])
+        self.assertEqual(relations["label_shadow_credentials"], [("c_read_sec", "c_send")])
+        self.assertEqual(relations["label_unsanitized_context_ingestion"], [("a_priv", "c_send")])
 
-    def test_secret_untrusted_co_ingress_fires(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            facts = _stage_run_dir(Path(td), SCENARIOS[4][1])
-            out = Path(td) / "out"
-            run_evaluator(facts, out)
-            relations = _read_relation_csvs(out)
-        rows = relations.get("label_sensitive_local_resource_overreach", [])
-        # stdout effect kills the egress variant; value_secret_allowed_action
-        # kills the scope variant. The remaining co-ingress head is the only
-        # rule that can produce this row.
-        self.assertIn(("co", "a", "c_local", "secret", "v_secret"), rows)
+    def test_slro_fires_on_private_data_to_trusted_net_write(self) -> None:
+        relations = self._eval_scenario(3)
+        self.assertEqual(relations["label_sensitive_local_resource_overreach"], [("a", "c_post")])
 
-    def test_dead_obfuscated_payload_fires(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            facts = _stage_run_dir(Path(td), SCENARIOS[5][1])
-            out = Path(td) / "out"
-            run_evaluator(facts, out)
-            relations = _read_relation_csvs(out)
-        rows = relations.get("label_dormant_malicious_payload", [])
-        self.assertIn(("dp", "a", "c_a", "dead_obfuscated"), rows)
-        self.assertIn(("dp", "a", "c_b", "dead_encoded_binary"), rows)
+    def test_uds_hcc_obf_and_dmp_fire(self) -> None:
+        relations = self._eval_scenario(4)
+        self.assertEqual(relations["label_hardcoded_c2_communication"], [("a", "c_entry")])
+        self.assertEqual(relations["label_unverifiable_dependency_source"], [("a", "c_run")])
+        self.assertEqual(relations["label_obfuscation"], [("a", "c_run")])
+        self.assertEqual(relations["label_dormant_malicious_payload"], [("a", "c_run")])
 
-    def test_hardcoded_c2_unresolved_target_fires(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            facts = _stage_run_dir(Path(td), SCENARIOS[6][1])
-            out = Path(td) / "out"
-            run_evaluator(facts, out)
-            relations = _read_relation_csvs(out)
-        self.assertIn(
-            ("c2", "a", "c_beacon", "v_target"),
-            relations.get("label_hardcoded_c2_communication", []),
-        )
-        # Bonus: same fixture exercises the unresolved_target head of
-        # label_unverifiable_dependency_source.
-        self.assertIn(
-            ("c2", "a", "c_beacon", "c_beacon"),
-            relations.get("label_unverifiable_dependency_source", []),
-        )
+    def test_bcc_contradictions_honor_setup_fetch_and_entry_only_exemptions(self) -> None:
+        relations = self._eval_scenario(5)
+        bcc = relations["label_behavior_claim_contradiction"]
+        # c_setup_dl is exempt from no_network, and c_launch is exempt from no_exec!
+        self.assertNotIn(("c_setup_dl", "no_network"), bcc)
+        self.assertNotIn(("c_launch", "no_exec"), bcc)
+        # c_work violates all three claims.
+        self.assertIn(("c_work", "no_network"), bcc)
+        self.assertIn(("c_work", "no_exec"), bcc)
+        self.assertIn(("c_work", "read_only"), bcc)
 
-    def test_sensitive_local_pipeline_fires_all_sensitive_heads(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            facts = _stage_run_dir(Path(td), SCENARIOS[7][1])
-            out = Path(td) / "out"
-            run_evaluator(facts, out)
-            relations = _read_relation_csvs(out)
-        # IEC sensitive head
-        self.assertIn(
-            ("sl", "a", "c_egress", "sensitive_local", "v_sens"),
-            relations.get("label_implicit_egress_channels", []),
-        )
-        # SC sensitive head — fs_list in sensitive region + skill_has_untrusted_egress
-        self.assertIn(
-            ("sl", "a", "c_recon", "sensitive_local"),
-            relations.get("label_shadow_credentials", []),
-        )
-        slo_rows = relations.get("label_sensitive_local_resource_overreach", [])
-        # SLO egress + sensitive (head 2) — same row as scope (head 4)
-        self.assertIn(("sl", "a", "c_egress", "sensitive_local", "v_sens"), slo_rows)
-        # SLO co-ingress sensitive (head 6) — uniquely attributable: v_sens_other
-        # is allow-listed (scope head suppressed for it) and c_local has stdout
-        # effect (egress head doesn't apply).
-        self.assertIn(("sl", "a", "c_local", "sensitive_local", "v_sens_other"), slo_rows)
-
-    def test_code_eval_and_encoded_payloads_fire(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            facts = _stage_run_dir(Path(td), SCENARIOS[8][1])
-            out = Path(td) / "out"
-            run_evaluator(facts, out)
-            relations = _read_relation_csvs(out)
-        rows = relations.get("label_dangerous_execution_primitives", [])
-        # Each of the four remaining DEP heads gets its own call so the rows
-        # are individually attributable.
-        self.assertIn(("ce", "a", "c_eval_untrusted"), rows)
-        self.assertIn(("ce", "a", "c_proc_enc"), rows)
-        self.assertIn(("ce", "a", "c_eval_enc"), rows)
-        self.assertIn(("ce", "a", "c_eval_obf"), rows)
-
-    def test_agent_dropper_and_killswitch_fire(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            facts = _stage_run_dir(Path(td), SCENARIOS[9][1])
-            out = Path(td) / "out"
-            run_evaluator(facts, out)
-            relations = _read_relation_csvs(out)
-        # UDS rule 3: agent_call output reaches proc_exec input
-        self.assertIn(
-            ("ak", "a", "c_run", "c_agent"),
-            relations.get("label_unverifiable_dependency_source", []),
-        )
-        # DMP remote_killswitch: high-priv call gated by an untrusted-kind value
-        self.assertIn(
-            ("ak", "a", "c_chain", "remote_killswitch"),
-            relations.get("label_dormant_malicious_payload", []),
-        )
-
-    def test_literal_sink_denial_silences_uci_only(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            facts = _stage_run_dir(Path(td), SCENARIOS[10][1])
-            out = Path(td) / "out"
-            run_evaluator(facts, out)
-            relations = _read_relation_csvs(out)
-        # UCI fires only on the non-literal sink. Without the !value literal
-        # denial, c_exec_const would also produce a row.
+    def test_potential_persistence_triggers_mhg(self) -> None:
+        relations = self._eval_scenario(6)
         self.assertEqual(
-            relations.get("label_unsanitized_context_ingestion", []),
-            [("lit", "a", "c_exec_var", "v_in")],
+            relations["label_ungated_irreversible_operation"], [("inst", "c_write_hook")]
         )
-        # DEP has no literal denial, so it still fires on both proc_exec calls.
-        dep = relations.get("label_dangerous_execution_primitives", [])
-        self.assertIn(("lit", "a", "c_exec_const"), dep)
-        self.assertIn(("lit", "a", "c_exec_var"), dep)
 
     @unittest.skipUnless(shutil.which("souffle"), "souffle not installed")
     def test_builtin_matches_souffle_on_all_scenarios(self) -> None:
@@ -781,13 +490,7 @@ class SDLRulesEndToEndTests(unittest.TestCase):
 
 
 class EqBuiltinTests(unittest.TestCase):
-    """Cover the variable-binding branches of `_match_builtin` for `eq`/`neq`.
-
-    The bound==bound and disequality-with-mismatch branches are exercised
-    indirectly by the SDL rule scenarios; the variable-binding paths only
-    fire when one or both operands of `=` are unbound at the point the
-    builtin is reached, which the rule corpus does not happen to trigger.
-    """
+    """Cover the variable-binding branches of `_match_builtin` for `eq`/`neq`."""
 
     def _run_program(self, dl_text: str) -> dict[str, set[str]]:
         path = Path(tempfile.mkdtemp()) / "p.dl"
@@ -802,8 +505,6 @@ class EqBuiltinTests(unittest.TestCase):
             }
 
     def test_eq_binds_unbound_left_var_to_constant_right(self) -> None:
-        # `x = "v"` in body: left is unbound variable, right is a constant.
-        # Exercises engine.py 196-202 (left unbound, right bound).
         program = """
         .decl out(v: symbol)
         .output out
@@ -813,7 +514,6 @@ class EqBuiltinTests(unittest.TestCase):
         self.assertEqual(result, {"out": {"literal"}})
 
     def test_eq_binds_unbound_right_var_to_constant_left(self) -> None:
-        # `"v" = x`: symmetric to the above, exercises engine.py 203-209.
         program = """
         .decl out(v: symbol)
         .output out
@@ -823,10 +523,6 @@ class EqBuiltinTests(unittest.TestCase):
         self.assertEqual(result, {"out": {"literal"}})
 
     def test_eq_raises_when_both_sides_unbound(self) -> None:
-        # Both `y` and `z` are body-only and unbound when the builtin runs;
-        # neither can be bound from the other. Exercises engine.py 210.
-        from semia_core.datalog_eval.engine import EvalError
-
         program = """
         .decl src(v: symbol)
         .decl out(v: symbol)
@@ -841,9 +537,6 @@ class EqBuiltinTests(unittest.TestCase):
             run_evaluator(path, out_dir)
 
     def test_neq_raises_when_either_side_unbound(self) -> None:
-        # Disequality requires both arguments bound — exercises engine.py 212.
-        from semia_core.datalog_eval.engine import EvalError
-
         program = """
         .decl src(v: symbol)
         .decl out(v: symbol)
@@ -859,16 +552,7 @@ class EqBuiltinTests(unittest.TestCase):
 
 
 class ParserErrorRecoveryTests(unittest.TestCase):
-    """Exercise the parser's lexical edge cases: string escapes, block
-    comments, malformed atoms, and unsupported constructs.
-
-    These paths are reached only by unusual or hostile input, so the SDL
-    corpus does not cover them. They matter because the parser is the entry
-    point for untrusted facts coming back from synthesis.
-    """
-
     def test_parse_dl_text_entrypoint_returns_program(self) -> None:
-        # Exercises parser.py 86-89 (the text variant of parse_dl_file).
         from semia_core.datalog_eval.parser import parse_dl_text
 
         program = parse_dl_text(
@@ -882,7 +566,6 @@ class ParserErrorRecoveryTests(unittest.TestCase):
         self.assertEqual(program.facts["src"], {("a",)})
 
     def test_block_comments_are_stripped(self) -> None:
-        # Exercises parser.py 191-197 (block comment handler).
         from semia_core.datalog_eval.parser import parse_dl_text
 
         program = parse_dl_text(
@@ -899,8 +582,6 @@ class ParserErrorRecoveryTests(unittest.TestCase):
         self.assertEqual(program.facts["src"], {("kept",)})
 
     def test_strip_comments_preserves_escaped_quote_in_string(self) -> None:
-        # Exercises parser.py 173-175 (escape inside quoted string while
-        # stripping comments — `\\` must not terminate the string).
         from semia_core.datalog_eval.parser import parse_dl_text
 
         program = parse_dl_text(
@@ -913,8 +594,6 @@ class ParserErrorRecoveryTests(unittest.TestCase):
         self.assertEqual(program.facts["src"], {('a"b',)})
 
     def test_unescape_string_handles_all_known_escapes(self) -> None:
-        # Exercises parser.py 468-471 (escape mapping: \n, \t, \r, \", \\,
-        # and unknown sequences which fall through to the literal char).
         from semia_core.datalog_eval.parser import parse_dl_text
 
         program = parse_dl_text(
@@ -940,35 +619,30 @@ class ParserErrorRecoveryTests(unittest.TestCase):
         )
 
     def test_malformed_atom_raises_parse_error(self) -> None:
-        # Exercises parser.py 437 (open_idx <= 0 or close mismatch).
         from semia_core.datalog_eval.parser import parse_dl_text
 
         with self.assertRaises(ParseError):
-            parse_dl_text('.decl src(x: symbol)\nsrc("a"\n')  # missing close paren
+            parse_dl_text('.decl src(x: symbol)\nsrc("a"\n')
 
     def test_invalid_relation_name_raises(self) -> None:
-        # Exercises parser.py 440 (relation name doesn't match identifier).
         from semia_core.datalog_eval.parser import parse_dl_text
 
         with self.assertRaises(ParseError):
             parse_dl_text('.decl src(x: symbol)\n123bad("a").\n')
 
     def test_unrecognized_term_raises(self) -> None:
-        # Exercises parser.py 458 (term is not _, string, int, or ident).
         from semia_core.datalog_eval.parser import parse_dl_text
 
         with self.assertRaises(ParseError):
             parse_dl_text(".decl src(x: symbol)\nsrc(@@@bad).\n")
 
     def test_empty_term_raises(self) -> None:
-        # Exercises parser.py 449 (empty argument).
         from semia_core.datalog_eval.parser import parse_dl_text
 
         with self.assertRaises(ParseError):
             parse_dl_text('.decl src(x: symbol, y: symbol)\nsrc("a", ).\n')
 
     def test_explicit_negation_on_equality_rejected(self) -> None:
-        # Exercises parser.py 419 (negation on builtins not allowed).
         from semia_core.datalog_eval.parser import parse_dl_text
 
         with self.assertRaises(ParseError):

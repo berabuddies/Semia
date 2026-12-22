@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 RiemaLabs
-"""Souffle-style SDL fact parser."""
+"""Souffle-style SDL fact and citation parser."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from .artifacts import Fact, FactProgram
 from .schema import CORE_SCHEMA, EVIDENCE_SCHEMA, EVIDENCE_TEXT_SCHEMA, EVIDENCE_UNIT_SCHEMA
 
 _RELATION_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+CITATION_PREFIX = "// Related text:"
+_REVIEW_DIRECTIVE_RE = re.compile(r"^//\s*(?:NO_CHANGE|REMOVE:|REPLACE:)")
 
 
 class FactParseError(ValueError):
@@ -17,7 +19,7 @@ class FactParseError(ValueError):
 
 
 def parse_facts(source: str, *, strict: bool = False) -> FactProgram:
-    """Parse SDL facts and split core facts from evidence sidecars."""
+    """Parse SDL facts, ``// Related text:`` citations, and evidence sidecars."""
 
     includes: list[str] = []
     directives: list[str] = []
@@ -26,12 +28,39 @@ def parse_facts(source: str, *, strict: bool = False) -> FactProgram:
     evidence: list[Fact] = []
     evidence_units: list[Fact] = []
     unknown: list[Fact] = []
+    citations: list[tuple[int, str]] = []
+    fact_citations: list[tuple[Fact, tuple[str, ...]]] = []
+    review_directives: list[tuple[int, str]] = []
+
+    active_quotes: list[str] = []
+    quotes_used = False
+
     for lineno, line in enumerate(source.splitlines(), 1):
+        raw_trimmed = line.strip()
+        if raw_trimmed.startswith(CITATION_PREFIX):
+            if quotes_used:
+                active_quotes = []
+            quotes_used = False
+            quote = raw_trimmed[len(CITATION_PREFIX) :].strip()
+            citations.append((lineno, quote))
+            if quote:
+                active_quotes.append(quote)
+            continue
+        if _REVIEW_DIRECTIVE_RE.match(raw_trimmed):
+            review_directives.append((lineno, raw_trimmed))
+            continue
+        if raw_trimmed.startswith(("// ===", "// ---")):
+            active_quotes = []
+            quotes_used = False
+            continue
+
         stripped = _strip_comment(line).strip()
         if not stripped:
             continue
         if stripped.startswith("#include"):
             includes.append(stripped)
+            active_quotes = []
+            quotes_used = False
             continue
         if stripped.startswith("#"):
             directives.append(stripped)
@@ -45,6 +74,9 @@ def parse_facts(source: str, *, strict: bool = False) -> FactProgram:
             continue
         if fact.relation in CORE_SCHEMA:
             core.append(fact)
+            if active_quotes:
+                fact_citations.append((fact, tuple(active_quotes)))
+                quotes_used = True
         elif fact.relation in EVIDENCE_TEXT_SCHEMA:
             evidence_text.append(fact)
         elif fact.relation in EVIDENCE_SCHEMA:
@@ -63,6 +95,9 @@ def parse_facts(source: str, *, strict: bool = False) -> FactProgram:
         evidence_unit_facts=tuple(evidence_units),
         unknown_facts=tuple(unknown),
         preprocessor_directives=tuple(directives),
+        citations=tuple(citations),
+        fact_citations=tuple(fact_citations),
+        review_directives=tuple(review_directives),
     )
 
 

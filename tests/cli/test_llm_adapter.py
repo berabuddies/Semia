@@ -44,13 +44,13 @@ def _perfect_validator(_run_dir: Path, _facts_path: Path) -> dict[str, object]:
 
 
 class LlmAdapterTests(unittest.TestCase):
-    def test_defaults_use_responses_gpt_55(self) -> None:
+    def test_defaults_use_responses_gpt_63_astra(self) -> None:
         with mock.patch.dict("os.environ", {}, clear=True):
             provider = llm_adapter.default_provider()
             model = llm_adapter.default_model(provider=provider)
 
         self.assertEqual(provider, "responses")
-        self.assertEqual(model, "gpt-5.5")
+        self.assertEqual(model, "gpt-6.3-astra")
 
     def test_openai_alias_maps_to_responses(self) -> None:
         with mock.patch.dict("os.environ", {}, clear=True):
@@ -93,13 +93,13 @@ class LlmAdapterTests(unittest.TestCase):
 
             self.assertEqual(result["status"], "synthesized")
             self.assertEqual(result["provider"], "responses")
-            self.assertEqual(result["model"], "gpt-5.5")
+            self.assertEqual(result["model"], "gpt-6.3-astra")
             self.assertEqual(result["base_url"], "https://api.openai.com/v1")
             self.assertEqual(
                 (run_dir / "synthesized_facts.dl").read_text(encoding="utf-8"), 'skill("demo").\n'
             )
             body = json_body(urlopen.call_args.args[0].data)
-            self.assertEqual(body["model"], "gpt-5.5")
+            self.assertEqual(body["model"], "gpt-6.3-astra")
             self.assertTrue(body["stream"])
             self.assertIn("Prepared Skill Source", body["input"])
             self.assertEqual(
@@ -208,7 +208,7 @@ class LlmAdapterTests(unittest.TestCase):
         with mock.patch.dict("os.environ", {}, clear=True):
             model = llm_adapter.default_model(provider="anthropic")
 
-        self.assertEqual(model, "claude-opus-4-7")
+        self.assertEqual(model, "claude-opus-5-6")
 
     def test_anthropic_provider_uses_raw_http(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -278,12 +278,12 @@ class LlmAdapterTests(unittest.TestCase):
             self.assertEqual(body["temperature"], 0)
             self.assertEqual(body["messages"][0]["role"], "user")
 
-    def test_anthropic_provider_defaults_to_opus_4_7(self) -> None:
-        """When --model is omitted, the anthropic provider defaults to opus-4-7."""
+    def test_anthropic_provider_defaults_to_opus_5_6(self) -> None:
+        """When --model is omitted, the anthropic provider defaults to claude-opus-5-6."""
 
         with mock.patch.dict("os.environ", {}, clear=True):
             model = llm_adapter.default_model(provider="anthropic")
-        self.assertEqual(model, "claude-opus-4-7")
+        self.assertEqual(model, "claude-opus-5-6")
 
     def test_codex_provider_writes_synthesized_facts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -346,7 +346,7 @@ class LlmAdapterTests(unittest.TestCase):
 
             self.assertEqual(result["provider"], "claude")
             # No --model supplied → falls back to claude provider default.
-            self.assertEqual(result["model"], "claude-opus-4-7")
+            self.assertEqual(result["model"], "claude-opus-5-6")
             self.assertEqual(
                 (run_dir / "synthesized_facts.dl").read_text(encoding="utf-8"), 'skill("demo").\n'
             )
@@ -388,7 +388,11 @@ class LlmAdapterTests(unittest.TestCase):
             with (
                 mock.patch.dict(
                     "os.environ",
-                    {"SEMIA_SYNTHESIS_N_ITERATIONS": "1", "SEMIA_SYNTHESIS_MAX_RETRIES": "1"},
+                    {
+                        "SEMIA_SYNTHESIS_N_ITERATIONS": "1",
+                        "SEMIA_SYNTHESIS_MAX_RETRIES": "1",
+                        "SEMIA_SYNTHESIS_CEILING": "0.95",
+                    },
                     clear=True,
                 ),
                 mock.patch("semia_cli.llm_providers.shutil.which", return_value="/bin/codex"),
@@ -449,7 +453,11 @@ class LlmAdapterTests(unittest.TestCase):
             with (
                 mock.patch.dict(
                     "os.environ",
-                    {"SEMIA_SYNTHESIS_N_ITERATIONS": "2", "SEMIA_SYNTHESIS_MAX_RETRIES": "0"},
+                    {
+                        "SEMIA_SYNTHESIS_N_ITERATIONS": "2",
+                        "SEMIA_SYNTHESIS_MAX_RETRIES": "0",
+                        "SEMIA_SYNTHESIS_CEILING": "0.95",
+                    },
                     clear=True,
                 ),
                 mock.patch("semia_cli.llm_providers.shutil.which", return_value="/bin/codex"),
@@ -1346,16 +1354,16 @@ class SynthesisPromptHardeningTests(unittest.TestCase):
             body = self._capture_openai_body(run_dir, model="gpt-4o")
             self.assertEqual(body.get("temperature"), 0)
 
-    def test_openai_payload_omits_temperature_for_gpt5_reasoning_model(self) -> None:
-        """Regression: gpt-5* rejects `temperature` with HTTP 400. The default
-        model is gpt-5.5, so out-of-box `semia scan` must succeed without
-        forcing the user to set SEMIA_OPENAI_TEMPERATURE=."""
+    def test_openai_payload_omits_temperature_for_gpt5_and_gpt6_reasoning_models(self) -> None:
+        """Regression: gpt-5* and gpt-6* reject `temperature` with HTTP 400."""
 
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = Path(tmp)
             self._write_run_dir(run_dir)
-            body = self._capture_openai_body(run_dir, model="gpt-5.5")
-            self.assertNotIn("temperature", body)
+            for model in ("gpt-5.5", "gpt-6.3-astra", "gpt-6.2-sol"):
+                with self.subTest(model=model):
+                    body = self._capture_openai_body(run_dir, model=model)
+                    self.assertNotIn("temperature", body)
 
     def test_openai_payload_omits_temperature_for_o_series(self) -> None:
         """Sibling reasoning families (o1*, o3*, o4*) reject `temperature` for
@@ -1472,6 +1480,72 @@ class ExtractFactsHardeningTests(unittest.TestCase):
         # lines. It still wins because it has a recognized tag.
         facts = extract_facts(response)
         self.assertIn("commentary", facts)
+
+    def test_extracts_sdl_and_patch_xml_tags(self) -> None:
+        from semia_cli.llm_providers import detect_response_tag, extract_facts
+
+        sdl_resp = 'Some preamble\n<sdl>\n#include "rules/sdl/skill_dl_static_analysis.dl"\naction("a", "llm").\n</sdl>\n'
+        self.assertEqual(detect_response_tag(sdl_resp), "sdl")
+        self.assertIn('action("a", "llm").', extract_facts(sdl_resp))
+        self.assertNotIn("<sdl>", extract_facts(sdl_resp))
+
+        patch_resp = "<patch>\n// NO_CHANGE\n</patch>"
+        self.assertEqual(detect_response_tag(patch_resp), "patch")
+        self.assertEqual(extract_facts(patch_resp), "// NO_CHANGE")
+
+    def test_no_change_patch_stops_refinement_loop_immediately(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            _prepare_run_dir(run_dir)
+            responses = iter(
+                [
+                    '<sdl>\n#include "rules/sdl/skill_dl_static_analysis.dl"\naction("a", "llm").\n</sdl>',
+                    "<patch>\n// NO_CHANGE\n</patch>",
+                ]
+            )
+            with (
+                mock.patch.dict(
+                    "os.environ",
+                    {"SEMIA_SYNTHESIS_N_ITERATIONS": "5", "SEMIA_SYNTHESIS_MAX_RETRIES": "0"},
+                    clear=True,
+                ),
+                mock.patch(
+                    "semia_cli.synthesis_loop.call_provider",
+                    side_effect=lambda *_a, **_k: next(responses),
+                ) as call,
+            ):
+                result = llm_adapter.synthesize_facts(
+                    run_dir,
+                    provider="codex",
+                    validator=lambda _r, _p: {
+                        "program_valid": True,
+                        "errors": 0,
+                        "composite_score": 0.45,
+                    },
+                )
+
+            self.assertEqual(result["stop_reason"], "no_change")
+            self.assertEqual(call.call_count, 2)
+
+    def test_quote_group_preserved_for_siblings_and_dropped_when_all_removed(self) -> None:
+        base = (
+            '#include "rules/sdl/skill_dl_static_analysis.dl"\n'
+            "// Related text: First group quote\n"
+            'action("a", "llm").\n'
+            'call("c1", "a").\n'
+            "// Related text: Second group quote\n"
+            'claim("read_only").\n'
+        )
+        diff = parse_incremental_diff(
+            '// REMOVE: call("c1", "a").\n// REMOVE: claim("read_only").\n'
+        )
+        assert diff is not None
+        patched = apply_incremental_patch(base, diff)
+        self.assertIn("// Related text: First group quote", patched)
+        self.assertIn('action("a", "llm").', patched)
+        self.assertNotIn('call("c1", "a").', patched)
+        self.assertNotIn("// Related text: Second group quote", patched)
+        self.assertNotIn('claim("read_only").', patched)
 
 
 class ResponseShapeExtractionTests(unittest.TestCase):

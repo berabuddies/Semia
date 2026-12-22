@@ -1,4 +1,4 @@
-.PHONY: help test coverage compile validate-plugin-manifests check types \
+.PHONY: help test coverage compile validate-plugin-manifests check lint types \
         build-check dist-build twine-check check-sdist build \
         bundle-plugins bundle-codex-plugin \
         assemble-plugin-skills check-plugin-skills \
@@ -22,6 +22,7 @@ help:
 	@echo "  coverage                  - run unit tests under coverage.py (writes coverage.xml)"
 	@echo "  compile                   - byte-compile sources"
 	@echo "  validate-plugin-manifests - check plugin manifests"
+	@echo "  lint                      - run ruff check and ruff format --check"
 	@echo "  types                     - run mypy over packages/ and build_backend/"
 	@echo "  check                     - compile + tests + manifest validation"
 	@echo "  build-check               - validate package metadata (writes $(BUILD_DIR)/build-check.json)"
@@ -44,6 +45,7 @@ test:
 	    tests.cli.test_semia_cli \
 	    tests.cli.test_semia_cli_integration \
 	    tests.cli.test_llm_adapter \
+	    tests.cli.test_recommendation \
 	    tests.cli.test_repair \
 	    tests.core.test_datalog_eval \
 	    tests.core.test_detector_report \
@@ -58,6 +60,7 @@ coverage:
 	    tests.cli.test_semia_cli \
 	    tests.cli.test_semia_cli_integration \
 	    tests.cli.test_llm_adapter \
+	    tests.cli.test_recommendation \
 	    tests.cli.test_repair \
 	    tests.core.test_datalog_eval \
 	    tests.core.test_detector_report \
@@ -83,9 +86,11 @@ check-plugin-skills:
 
 check: compile test validate-plugin-manifests check-plugin-skills
 
-# Run mypy in permissive mode (`ignore_missing_imports`, no `disallow_untyped_defs`
-# yet). The CI step that calls this target is `continue-on-error: true` for now
-# so existing code lands as a baseline; tighten the config as type coverage grows.
+lint:
+	$(PYTHON) -m ruff check .
+	$(PYTHON) -m ruff format --check .
+
+# Enforced in CI (`ci.yml` types job).
 types:
 	$(PYTHON) -m mypy --config-file pyproject.toml \
 	    packages/semia-core/src \
@@ -136,8 +141,12 @@ bundle-codex-plugin: bundle-plugin-codex
 # `semia` console entry point is wired up. Catches packaging bugs (missing
 # package data, wrong entry point string) that `twine check` cannot detect.
 smoke-installed:
-	$(PYTHON) -m pip install --force-reinstall --no-deps $(BUILD_DIR)/*.whl
-	semia --help > /dev/null
+	@if $(PYTHON) -m pip --version >/dev/null 2>&1; then \
+	    $(PYTHON) -m pip install --force-reinstall --no-deps $(BUILD_DIR)/*.whl ; \
+	else \
+	    uv pip install --python $(PYTHON) --force-reinstall --no-deps $(BUILD_DIR)/*.whl ; \
+	fi
+	PATH="$(dir $(abspath $(PYTHON))):$$PATH" semia --help > /dev/null
 	@echo "smoke-installed: semia entry point is importable"
 
 # Confirm each bundled zipapp actually runs end-to-end (the drift check in CI

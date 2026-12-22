@@ -23,7 +23,7 @@ SYNTHESIZED_FACTS = "synthesized_facts.dl"
 # Mirrors of the synthesis-loop defaults exposed for `semia synthesis-status` so
 # the reported stop criteria match what `synthesize_facts` actually uses. Keep
 # in sync with llm_config.DEFAULT_SYNTHESIS_CEILING / plateau defaults.
-SYNTHESIS_PLATEAU_CEILING = 0.9
+SYNTHESIS_PLATEAU_CEILING = 0.6
 SYNTHESIS_PLATEAU_PATIENCE_DEFAULT = 3
 SYNTHESIS_PLATEAU_MIN_IMPROVEMENT_DEFAULT = 0.01
 
@@ -476,7 +476,7 @@ def _add_llm_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model",
         help="model name passed to the provider (free-form); default: "
-        "SEMIA_LLM_MODEL, or gpt-5.5 (responses), claude-opus-4-7 "
+        "SEMIA_LLM_MODEL, or gpt-6.3-astra (responses), claude-opus-5-6 "
         "(anthropic / claude), provider default (codex)",
     )
     parser.add_argument(
@@ -539,11 +539,22 @@ def _synthesis_status(args: argparse.Namespace, stdout: TextIO) -> None:
     support = (check_payload or {}).get("evidence_support_coverage")
     reference = (alignment_payload or {}).get("reference_unit_coverage")
     grounding = (alignment_payload or {}).get("grounding_score")
+    semantic_cov = (check_payload or {}).get("semantic_coverage")
+    dataflow_coh = (check_payload or {}).get("dataflow_coherence")
+    completeness = (check_payload or {}).get("completeness")
+    cgrs_composite = (check_payload or {}).get("composite_score")
     program_valid = (check_payload or {}).get("program_valid")
     taint_threshold = (check_payload or {}).get("evidence_taint_threshold")
 
-    score = _composite_synthesis_score(match_rate, support, reference, effective["score_weights"])
+    if not effective["weights_overridden"] and cgrs_composite is not None:
+        score: float | None = float(cgrs_composite)
+    else:
+        score = _composite_synthesis_score(
+            match_rate, support, reference, effective["score_weights"]
+        )
     ceiling = effective["ceiling"]
+    distance = round(max(0.0, 1.0 - score), 6) if score is not None else None
+    distance_threshold = round(max(0.0, 1.0 - ceiling), 6)
     suggestions = _synthesis_suggestions(check_payload, alignment_payload, score, ceiling)
 
     payload = {
@@ -551,6 +562,10 @@ def _synthesis_status(args: argparse.Namespace, stdout: TextIO) -> None:
         "program_valid": program_valid,
         "scores": {
             "composite": score,
+            "semantic_distance": distance,
+            "semantic_coverage": semantic_cov,
+            "dataflow_coherence": dataflow_coh,
+            "completeness": completeness,
             "evidence_match_rate": match_rate,
             "evidence_support_coverage": support,
             "reference_unit_coverage": reference,
@@ -559,6 +574,7 @@ def _synthesis_status(args: argparse.Namespace, stdout: TextIO) -> None:
         },
         "stop_criteria": {
             "ceiling_score": ceiling,
+            "distance_threshold": distance_threshold,
             "plateau_patience_iterations": effective["plateau_patience"],
             "plateau_min_improvement": effective["plateau_min_improvement"],
             "ceiling_reached": score is not None and score >= ceiling,
@@ -576,14 +592,7 @@ def _synthesis_status(args: argparse.Namespace, stdout: TextIO) -> None:
 def _effective_synthesis_settings(
     metadata_payload: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Resolve stop-criteria and scoring settings to display.
-
-    Prefers values frozen in ``synthesis_metadata.json`` so historical runs
-    report what they actually used. Falls back to the live
-    ``SynthesisSettings`` (env-driven) when metadata is absent or partial —
-    e.g. plugin-mode runs that go through ``synthesize --facts`` and never
-    invoke the LLM loop.
-    """
+    """Resolve stop-criteria and scoring settings to display."""
 
     live = SynthesisSettings.from_env()
     meta = metadata_payload or {}
@@ -599,6 +608,7 @@ def _effective_synthesis_settings(
             weights = live.score_weights
     else:
         weights = live.score_weights
+    weights_overridden = bool(meta.get("weights_overridden", live.weights_overridden))
     return {
         "ceiling": float(meta.get("ceiling", live.ceiling)),
         "plateau_patience": int(meta.get("plateau_patience", live.plateau_patience)),
@@ -606,6 +616,7 @@ def _effective_synthesis_settings(
             meta.get("plateau_min_improvement", live.plateau_min_improvement)
         ),
         "score_weights": weights,
+        "weights_overridden": weights_overridden,
     }
 
 
@@ -639,19 +650,42 @@ def _synthesis_suggestions(
         suggestions.append("Fix structural errors listed in synthesis_check.json before scoring.")
         return suggestions
     if score is not None and score >= ceiling:
-        suggestions.append(f"Composite score {score:.3f} ≥ ceiling {ceiling}; ship.")
+        suggestions.append(
+            f"Composite score {score:.3f} ≥ ceiling {ceiling} "
+            f"(distance {max(0.0, 1.0 - score):.3f} ≤ {max(0.0, 1.0 - ceiling):.3f}); ship."
+        )
         return suggestions
+    unsupplied = check_payload.get("unsupplied_inputs") or []
+    if unsupplied:
+        suggestions.append(
+            f"{len(unsupplied)} unsupplied call input(s): connect producers via data(call, v) "
+            "or action parameters via data(action, v)."
+        )
+    empty_actions = check_payload.get("empty_actions") or []
+    if empty_actions:
+        suggestions.append(
+            f"Empty action(s) ({', '.join(str(a) for a in empty_actions[:5])}): add call(c, a) "
+            "facts or remove unused action declarations."
+        )
+    unlinked_calls = check_payload.get("unlinked_calls") or []
+    if unlinked_calls:
+        suggestions.append(
+            f"Unlinked call(s) ({', '.join(str(c) for c in unlinked_calls[:5])}): connect "
+            "multi-call actions with ctrl(c1, c2) or ctrl_condition(c1, c2, cond)."
+        )
     match_rate = (alignment_payload or {}).get("evidence_match_rate")
     if match_rate is not None and float(match_rate) < 0.6:
         suggestions.append(
-            "Low evidence_match_rate: rewrite *_evidence_text(...) quotes to match "
-            "actual phrases in prepared_skill.md (no paraphrasing)."
+            "Low evidence_match_rate: rewrite `// Related text: <quote>` lines to copy "
+            "verbatim excerpts from prepared_skill.md (no paraphrasing)."
         )
+    sem_cov = check_payload.get("semantic_coverage")
     reference = (alignment_payload or {}).get("reference_unit_coverage")
-    if reference is not None and float(reference) < 0.4:
+    cov_val = sem_cov if sem_cov is not None else reference
+    if cov_val is not None and float(cov_val) < 0.4:
         suggestions.append(
-            "Low reference_unit_coverage: cover more of prepared_skill.md by adding "
-            "evidence-text facts for under-covered actions/calls."
+            "Low semantic coverage: inspect uncovered passages in prepared_skill.md and add "
+            "missing operations with `// Related text:` citations."
         )
     if check_payload.get("warnings"):
         suggestions.append(

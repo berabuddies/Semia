@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -318,8 +319,14 @@ def _flatten_tree_with_dispatch(
             pending_source_file = node.text if _looks_like_source_path(node.text) else None
             continue
         if node.type == "code_block":
-            is_real_inlined = pending_source_file in inlined_paths
-            attributed = pending_source_file if is_real_inlined else source_file
+            is_real_inlined = (
+                pending_source_file is not None and pending_source_file in inlined_paths
+            )
+            attributed: str = (
+                pending_source_file
+                if (is_real_inlined and pending_source_file is not None)
+                else source_file
+            )
             if (
                 pending_source_file
                 and node.info in {"", "text"}
@@ -534,15 +541,17 @@ def _inline_directory(
         attributed.append(_AttributedLine(_INLINED_HEADING, _GENERATED_SOURCE, 0))
         attributed.append(_AttributedLine("", _GENERATED_SOURCE, 0))
         for entry in aux_files:
-            # Use a 6-backtick fence so any 3- or 4-backtick code fences inside
-            # the inlined content (common in README.md / *.md files) cannot
-            # prematurely close the outer wrapper. CommonMark requires the
-            # closing fence to have at least as many backticks as the opening.
+            # Compute a fence strictly longer than any backtick run inside the
+            # inlined content (minimum 6) so inner fences cannot prematurely
+            # close the outer CommonMark wrapper.
+            raw_aux = _read_text(root / entry.path).rstrip()
+            max_ticks = max((len(m.group(0)) for m in re.finditer(r"`+", raw_aux)), default=0)
+            fence = "`" * max(6, max_ticks + 1)
             attributed.append(_AttributedLine(f"### {entry.path}", entry.path, 0))
             attributed.append(_AttributedLine("", entry.path, 0))
-            attributed.append(_AttributedLine("``````text", entry.path, 0))
-            attributed.extend(_text_lines(entry.path, _read_text(root / entry.path).rstrip()))
-            attributed.append(_AttributedLine("``````", entry.path, 0))
+            attributed.append(_AttributedLine(f"{fence}text", entry.path, 0))
+            attributed.extend(_text_lines(entry.path, raw_aux))
+            attributed.append(_AttributedLine(fence, entry.path, 0))
             attributed.append(_AttributedLine("", entry.path, 0))
 
     return _render_enriched(attributed)
@@ -634,7 +643,7 @@ def _hash_inventory(root: Path, inventory: tuple[FileInventoryEntry, ...]) -> st
 
 def _read_text(path: Path) -> str:
     data = path.read_bytes()
-    return data.decode("utf-8", errors="replace")
+    return data.decode("utf-8-sig", errors="replace")
 
 
 def _line_count(text: str) -> int:

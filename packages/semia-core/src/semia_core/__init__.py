@@ -23,7 +23,7 @@ from .artifacts import (
     SkillSource,
     SourceMapEntry,
 )
-from .checker import check_program
+from .checker import build_constraints_text, check_program
 from .evidence import align_evidence_text
 from .facts import parse_facts
 from .pipeline import (
@@ -38,11 +38,14 @@ from .pipeline import (
 )
 from .prepare import build_prepare_bundle
 from .report import render_markdown_report
+from .schema import SDL_VERSION
+from .scorer import DISTANCE_THRESHOLD, ScoreResult, score_sdl
 
 __all__ = [
     "AuditReport",
     "CheckIssue",
     "CheckResult",
+    "DISTANCE_THRESHOLD",
     "DetectorResult",
     "EvidenceAlignment",
     "EvidenceAlignmentResult",
@@ -51,11 +54,14 @@ __all__ = [
     "FileInventoryEntry",
     "Finding",
     "PrepareBundle",
+    "SDL_VERSION",
+    "ScoreResult",
     "SemanticUnit",
     "SkillSource",
     "SourceMapEntry",
-    "align_evidence_text",
     "align_evidence",
+    "align_evidence_text",
+    "build_constraints_text",
     "build_prepare_bundle",
     "check",
     "check_facts",
@@ -67,4 +73,5 @@ __all__ = [
     "render_markdown_report",
     "render_report",
     "report",
+    "score_sdl",
 ]

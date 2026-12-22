@@ -1,7 +1,7 @@
 {
   "name": "semia",
-  "version": "0.1.2",
-  "description": "Representation Synthesis workflow for auditing agent skills in Codex.",
+  "version": "0.1.3",
+  "description": "Interpretable security audit workflow for AI agent skills in Codex.",
   "author": {
     "name": "RiemaLabs",
     "email": "hongbo@riema.xyz",
@@ -20,8 +20,8 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "Semia",
-    "shortDescription": "Audit agent skills with Semia SDL V2.",
-    "longDescription": "Runs a plugin-first Semia workflow where Codex performs Stage 2 evidence-backed SDL extraction and deterministic Semia tools prepare, validate, detect, and report findings.",
+    "shortDescription": "Audit agent skills with Semia.",
+    "longDescription": "Runs a plugin-first Semia workflow where Codex extracts evidence-backed SDL facts and deterministic Semia tools prepare, validate, detect, and report findings.",
     "developerName": "RiemaLabs",
     "category": "Developer Tools",
     "capabilities": [
@@ -34,7 +34,7 @@
     "defaultPrompt": [
       "semia scan ./some-skill",
       "Run Semia audit on this skill",
-      "Audit this plugin for SDL V2 risks"
+      "Audit this plugin for behavior risks"
     ],
     "brandColor": "#2563EB"
   }

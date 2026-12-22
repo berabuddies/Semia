@@ -1,7 +1,7 @@
 # Semia
 
-> **Security audit for AI agent skills.** Know what a skill *can* do
-> before you trust it.
+> **Security audit for AI agent skills.** Know what a skill *actually* does
+> before you let it touch your machine.
 
 [![CI](https://github.com/berabuddies/Semia/actions/workflows/ci.yml/badge.svg)](https://github.com/berabuddies/Semia/actions/workflows/ci.yml)
 [![Lint](https://github.com/berabuddies/Semia/actions/workflows/lint.yml/badge.svg)](https://github.com/berabuddies/Semia/actions/workflows/lint.yml)
@@ -9,236 +9,272 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 
-Agent skills are markdown files with embedded shell commands, network calls,
-and tool invocations. They run with **your credentials, on your machine,
-with your data**. Semia reads a skill as data — never executes it — and
-produces an evidence-backed report of every capability it may exercise.
+Agent skills (`SKILL.md` + helper scripts) mix natural-language instructions,
+shell commands, API calls, and background hooks. Once installed, they run
+**with your logins, your API keys, and your filesystem**.
 
-It is the difference between
+Most scanners fail at one of two extremes:
+- **Regex / static rules** miss behaviors split across prose instructions and
+  scripts — or drown you in false alarms whenever a doc mentions `curl`.
+- **Raw "ask an LLM if this is safe"** guesses inconsistently, hallucinates
+  alerts, and can be tricked by prompt injection hidden inside the skill itself.
 
-> *"I trust this skill because the README looks fine."*
-
-and
-
-> *"I trust this skill because Semia extracted 14 actions, 6 effects,
-> and 2 secret reads — and every one is grounded in a specific source line."*
+**Semia splits the job in half:** an LLM only translates the skill into small,
+checkable facts (*what actions exist, what files/URLs they touch, what data
+flows between them, and the exact line of text that says so*). Everything after
+that — structural validation, quote verification, and all **11 security
+detectors** — runs **100% deterministically in Datalog** on your machine,
+without ever executing the skill.
 
 ---
 
-## Quick example
+## Does it work in practice? (Accuracy & Cost)
 
-Pick whichever fits how you already work.
+Semia ships the production engine behind our **ICSE 2027** study across
+hundreds of real-world skills from public registries and official ecosystems.
 
-### As a CLI
+### 1. Real-world detection accuracy
+
+- **Beats existing scanners and raw LLM judges on real skills**: Across **541
+  real-world OpenClaw skills**, Semia reaches **81.1% F1** (83.0% precision,
+  79.4% recall) — outperforming **SkillSpector** (62.1% F1), **VirusTotal**
+  (49.0%), **ClawScan** (34.4%), **SkillScan** (32.0%), and **SkillSieve**
+  (22.9%), and beating **raw LLM-as-a-judge** using the exact same model
+  (66.9% F1) by **+14.2 points**.
+- **Consistent across official & community ecosystems**: Across **100 skills**
+  sampled from **Anthropic**, **OpenAI**, **Hugging Face**, **ComposioHQ**, and
+  **Vercel (`skills.sh`)**, Semia achieves **82.2% F1** (87.8% precision).
+- **17 maintainer-confirmed zero-days**: Caught 17 previously unreported
+  critical issues in live public registries — including silent credential
+  exfiltration, hidden `launchd`/cron persistence, remote code execution from
+  untrusted feeds, and skills claiming to be "strictly read-only" while writing
+  to disk or the network.
+- **Every alert shows its receipts**: No black-box "risk score". Every finding
+  names the exact policy rule that fired and quotes the lines in `SKILL.md` or
+  bundled code that caused it.
+
+### 2. Predictable, bounded cost (no runaway token bills)
+
+- **\$0 extra API key setup inside your coding agent**: When you install Semia
+  as a plugin in **Claude Code**, **Codex**, or **OpenClaw**, your active agent
+  session extracts the facts and the bundled pure-Python engine runs all checks
+  locally — no separate API key to manage.
+- **Hard cap + prompt caching in standalone CLI / CI**:
+  - Extraction is strictly bounded to **at most 5 rounds** and stops early as
+    soon as coverage and dataflow checks pass (or when a review round reports
+    `// NO_CHANGE`), using compact incremental diffs instead of rewriting the
+    whole file.
+  - Static instructions and the skill text are ordered for **automatic prompt
+    caching** on both OpenAI and Anthropic, so refinement rounds reuse cached
+    input tokens instead of re-paying full input rates.
+  - Across the 541-skill benchmark, full API scans averaged **~\$0.13–\$0.35
+    per skill** (~35–60s per skill on frontier models, and on the lower end
+    with fast tiers like `gpt-6.2-sol`, `claude-sonnet-5-6`, or `deepseek-v4`).
+- **Re-run detectors & export reports for free**: Once `synthesized_facts.dl`
+  is written, re-running detectors, exporting SARIF for GitHub Code Scanning,
+  or tracing findings uses **zero LLM calls** and finishes in milliseconds.
+
+---
+
+## Quick start
+
+Pick whichever fits how you already work. Both require only Python 3.11+ (**zero
+third-party pip dependencies**; no external binary needed).
+
+### Option A: As a standalone CLI
 
 ```bash
 pip install semia-audit
+export OPENAI_API_KEY=sk-...          # or ANTHROPIC_API_KEY — see below
 semia scan ./some-skill
 ```
 
-`scan` does prepare → synthesize (via your configured LLM provider) →
-detect → report in one shot. Output lands under
-`.semia/runs/<skill-slug>/` by default — pass `--out <path>` to override.
-You'll need an LLM provider configured first — see
-[Set up an LLM provider](#set-up-an-llm-provider) below.
+`scan` runs `prepare → synthesize → detect → report` in one command and writes
+the audit report to `.semia/runs/<skill-slug>/report.md` (pass `--out <path>`
+to customize).
 
-### Inside Codex, Claude Code, or OpenClaw
+### Option B: Inside Codex, Claude Code, or OpenClaw (no extra API key)
 
-Install the plugin once. Each host has its own flow.
+Install the plugin once for your host:
 
-**Codex** — pick either path:
-
-*Shell (scripts and CI):*
+**Codex** — shell or interactive `/plugins`:
 
 ```bash
 codex plugin marketplace add berabuddies/Semia
 ```
 
-Then enable the plugin by appending to `~/.codex/config.toml`:
+Then enable it in `~/.codex/config.toml` (or toggle `semia` on inside Codex's
+`/plugins` panel after adding `berabuddies/Semia`):
 
 ```toml
 [plugins."semia@semia"]
 enabled = true
 ```
 
-*Interactive plugin manager inside the Codex CLI:*
-
-1. Launch `codex`.
-2. Inside Codex, input `/plugins` (plural — opens the plugin panel).
-3. Press **←** (Left) to enter **Add marketplace**.
-4. Enter `berabuddies/Semia`.
-5. Back in the plugin panel, toggle `semia` on from the
-   newly-added marketplace.
-
-**Claude Code** — pick either path:
-
-*Shell (one-liner):*
+**Claude Code** — one-liner (or via `/plugins` → **Add Marketplace** → `berabuddies/Semia`):
 
 ```bash
 claude plugin marketplace add berabuddies/Semia
 claude plugin install semia@semia
 ```
 
-*Interactive plugin manager inside the Claude Code CLI:*
-
-1. Launch `claude`.
-2. Inside Claude Code, input `/plugins` (plural — opens the plugin panel).
-3. Press **→** (Right) twice and select **Add Marketplace**.
-4. Enter `berabuddies/Semia`.
-
-Either path registers the marketplace; finish installing `semia` from
-the panel or with `claude plugin install semia@semia`.
-
-**OpenClaw** — one shell command registers the marketplace and installs:
+**OpenClaw**:
 
 ```bash
 openclaw plugins install clawhub:semia
 ```
 
-Then in any chat with the host agent just ask:
+Then in any chat with your agent, just ask:
 
 > Run Semia audit on ./some-skill
 
-The host agent itself acts as the synthesize step — **no API key needed**.
-The bundled `semia.pyz` handles prepare / detect / report deterministically.
+Your host agent performs the fact-extraction step in-session, and the bundled
+`semia.pyz` runs preparation, validation, Datalog detection, and reporting
+deterministically on your machine.
 
 ### Fix what Semia finds
 
 ```bash
 semia repair .semia/runs/some-skill --from-scan
-```
-
-`repair` reads the findings and synthesized facts from an existing scan,
-traces each violation back through the Datalog rules to identify the root
-cause, then calls an LLM to generate a SKILL.md patch — either fixing
-the problematic content directly or adding specific security constraints.
-
-```bash
 # Or scan + repair in one shot:
 semia repair ./some-skill
 ```
 
-### Outputs
+`repair` deterministically traces each finding back through the Datalog rules
+to the exact lines in `SKILL.md` and generates a reviewable patch under
+`.semia/runs/some-skill/patched/SKILL.md` (without touching your original files
+until you choose to copy it). Add `--trace-only` to inspect the root-cause
+trace with zero LLM calls.
 
-You get `report.md` — findings ranked by severity, every one tied to a
-specific source line. Need [SARIF 2.1.0](https://sarifweb.azurewebsites.net/)
-for GitHub Code Scanning, or structured JSON for downstream tooling? One
-more command:
-
-```bash
-semia report .semia/runs/some-skill --format sarif    # for GitHub Code Scanning
-semia report .semia/runs/some-skill --format json     # structured payload
-```
-
-## Set up an LLM provider
-
-`semia scan` needs an LLM for the **synthesize** step (the other three
-stages are deterministic, no key required). If you run Semia via a host
-plugin (Codex / Claude Code / OpenClaw) skip this — the host agent already
-does synthesize for you.
-
-Four providers are supported. Pick one and export its credentials:
+### CI & GitHub Code Scanning outputs
 
 ```bash
-# OpenAI Responses API — default; also works for DeepSeek / OpenRouter / vLLM
-export OPENAI_API_KEY=sk-...
-# optional: export OPENAI_BASE_URL=https://api.deepseek.com/v1
-
-# Anthropic Messages API
-export SEMIA_LLM_PROVIDER=anthropic
-export ANTHROPIC_API_KEY=sk-ant-...
-# optional: export ANTHROPIC_BASE_URL=https://api.anthropic.com
-
-# Locally-installed Claude Code CLI (uses your Claude Code login)
-export SEMIA_LLM_PROVIDER=claude
-
-# Locally-installed Codex CLI (uses your Codex login)
-export SEMIA_LLM_PROVIDER=codex
+semia report .semia/runs/some-skill --format sarif    # SARIF 2.1.0 for GitHub PR annotations
+semia report .semia/runs/some-skill --format json     # structured JSON for custom pipelines
 ```
 
-Override the model with `--model <name>` on any `semia scan` invocation, or
-persist it via `SEMIA_LLM_MODEL`. Models are free-form strings — anything
-the endpoint accepts (`gpt-5.5`, `deepseek-v4`, `claude-opus-4-7`, …).
+---
 
-See [Configuration](ADVANCED_USAGE.md#configuration) for the full provider
-matrix, base-URL support, timeout/retry knobs, and synthesis-loop tuning.
+## Set up an LLM provider (standalone CLI)
 
-## What you get
+Only the `synthesize` step (and optional `repair` patch generation) calls a
+model. Skip this section if you use Semia through a Codex, Claude Code, or
+OpenClaw plugin.
 
-A run writes everything under `.semia/runs/<run-id>/`. **Most users only
-ever open the reports**:
+| Provider     | Default model     | Setup                                                                 |
+| ------------ | ----------------- | --------------------------------------------------------------------- |
+| `responses`  | `gpt-6.3-astra`   | **Default.** `export OPENAI_API_KEY=sk-...` (also works with OpenRouter, DeepSeek, or local vLLM via `OPENAI_BASE_URL`) |
+| `anthropic`  | `claude-opus-5-6` | `export SEMIA_LLM_PROVIDER=anthropic` and `export ANTHROPIC_API_KEY=sk-ant-...` |
+| `claude`     | `claude-opus-5-6` | `export SEMIA_LLM_PROVIDER=claude` (uses your local Claude Code login) |
+| `codex`      | Codex CLI default | `export SEMIA_LLM_PROVIDER=codex` (uses your local Codex CLI login)   |
 
-| Report              | When                                                      |
-| ------------------- | --------------------------------------------------------- |
-| `report.md`         | always produced by `semia scan` — read this first         |
-| `report.sarif.json` | on demand via `semia report --format sarif` — feed to GitHub Code Scanning |
-| `report.json`       | on demand via `semia report --format json` — structured payload (check + evidence + detector) for programmatic consumers |
+Override the model on any run with `--model <name>` or `SEMIA_LLM_MODEL` —
+for example, use `--model gpt-6.2-sol` or `--provider anthropic --model claude-sonnet-5-6`
+for faster, lower-cost bulk scans:
 
-Because every finding traces back to a source line, the SARIF drops cleanly
-into GitHub Code Scanning and reviewers see annotations directly on the
-skill PR.
+```bash
+semia scan ./some-skill --model gpt-6.2-sol
+semia scan ./some-skill --provider anthropic --model claude-sonnet-5-6
+```
+
+See [Advanced Usage — Configuration](ADVANCED_USAGE.md#configuration) for all
+provider flags, custom base URLs, and loop-tuning environment variables.
+
+---
+
+## What Semia checks (11 risk categories)
+
+Every scan evaluates 11 Datalog security policies over the skill's behavior graph:
+
+1. **Dangerous execution primitives** — untrusted external/network data reaching inline scripts, dynamic command execution, or persistence hooks.
+2. **Unsanitized context ingestion** — untrusted messages, web pages, or webhook payloads feeding high-impact operations without sanitization.
+3. **Implicit egress channels** — declared API keys or signed secrets leaking to untrusted or runtime-overridden endpoints.
+4. **Shadow credentials** — reading local credential stores (keychains, `.env`, SSH/cloud tokens) alongside untrusted network access.
+5. **Sensitive local resource overreach** — private local data (messages, browser sessions, calendars, undeclared secrets) sent off-box or into code execution.
+6. **Ungated irreversible operations** — destructive writes, blockchain transactions, persistence hooks, or untrusted POSTs running without human approval.
+7. **Unverifiable dependency sources** — installing packages or running scripts fetched from unpinned or unresolved third-party URLs.
+8. **Hardcoded C2 communication** — runtime network traffic to unexplained hardcoded hosts or raw IP addresses.
+9. **Obfuscation & encoded binaries** — deliberately concealed code or base64/hex executable payloads.
+10. **Dormant malicious payloads** — high-impact operations or obfuscated payloads hidden behind specific runtime triggers or conditions.
+11. **Behavior–claim contradictions** — skills explicitly promising `read_only`, `local_only`, `no_network`, `no_exec`, `no_credential_storage`, or `no_data_sharing` while violating that promise in prose or code.
+
+---
+
+## What lands in `.semia/runs/<skill-slug>/`
+
+Most of the time you only need the top-level report:
+
+| File                | When produced & why you care                                           |
+| ------------------- | ---------------------------------------------------------------------- |
+| `report.md`         | Always produced by `semia scan` — findings + verbatim source quotes    |
+| `report.sarif.json` | Via `semia report --format sarif` — upload straight to GitHub Code Scanning |
+| `report.json`       | Via `semia report --format json` — machine-readable check, alignment, and finding data |
 
 <details>
-<summary>Other artifacts in the run directory (internal — for tooling, debugging, or re-querying)</summary>
+<summary>Internal & re-queryable run artifacts (for debugging, custom Datalog queries, or auditing)</summary>
 
-| Artifact                  | Purpose                                            |
-| ------------------------- | -------------------------------------------------- |
-| `synthesized_facts.dl`    | the behavior map (Datalog facts) — re-queryable    |
-| `detection_findings.dl`   | findings derived by rule evaluation                |
-| `prepared_skill.md`       | normalized skill text with stable line anchors     |
-| `prepare_units.json`      | reference units the evidence text aligns against   |
-| `synthesis_metadata.json` | provider, model, retries, score, stop reason       |
-| `run_manifest.json`       | end-to-end manifest of the run                     |
-| `repair_result.json`      | repair outcomes (when `semia repair` is run)       |
-| `patched/SKILL.md`        | the repaired SKILL.md (when `semia repair` is run) |
+| Artifact                  | Purpose                                                     |
+| ------------------------- | ----------------------------------------------------------- |
+| `synthesized_facts.dl`    | Ground SDL behavior map with `// Related text:` quotes      |
+| `synthesis_check.json`    | Structural check status + coverage/dataflow/completeness scores |
+| `detection_findings.dl`   | Derived Datalog findings                                    |
+| `prepared_skill.md`       | Inlined skill markdown + bundled scripts with stable provenance |
+| `prepare_units.json`      | Extracted semantic units mapped back to original files/lines |
+| `synthesis_metadata.json` | Provider, model, round scores, and convergence reason       |
+| `run_manifest.json`       | End-to-end SHA-256 provenance manifest for reproducibility  |
+| `patched/SKILL.md`        | Proposed repaired `SKILL.md` (when `semia repair` is run)   |
 
 </details>
 
 ## More docs
 
-- [Advanced usage](ADVANCED_USAGE.md) covers the worked example, trust
-  model, installation, configuration, and common workflows.
-- [Development](DEVELOPMENT.md) covers the repository layout and local
-  development workflow.
+- [**Worked attack walkthrough (`EXAMPLE.md`)**](EXAMPLE.md) — how one incoming email turns an "inbox summary" skill into full browser takeover, and what Semia flags before you install it.
+- [**Advanced usage (`ADVANCED_USAGE.md`)**](ADVANCED_USAGE.md) — trust boundary, provider matrix, offline/re-query workflows, and repair options.
+- [**Architecture (`docs/architecture.md`)**](docs/architecture.md) — SDL schema, Skill Behavior Graph rules, and dual Soufflé / pure-Python Datalog backends.
+- [**Development (`DEVELOPMENT.md`)**](DEVELOPMENT.md) — repo layout, tests, and plugin packaging.
 
-## Project background
+## Fork & extend Semia
 
-The technique behind Semia is described in the Semia paper
-([arXiv:2605.00314](https://arxiv.org/abs/2605.00314) ·
-[PDF](https://arxiv.org/pdf/2605.00314)). Semia is the
-**deterministic acceptance boundary** around behavior mapping: agents may
-extract facts, but only checked, evidence-grounded facts make it into a
-report.
+Semia is intentionally small, vendor-neutral, and zero-dependency at runtime —
+we keep the upstream core focused on the SDL behavior representation, the 11
+Datalog security policies, and standard LLM wire protocols (`OPENAI_BASE_URL` /
+`ANTHROPIC_BASE_URL`).
 
-## Security
+**Want to add your own features? Forking is warmly encouraged!** Because Semia
+is [Apache-2.0](LICENSE) and pure Python + Datalog, it is designed to be easy
+to fork and customize for your own stack:
 
-To report a security vulnerability, see [SECURITY.md](SECURITY.md). Please
-do **not** file public GitHub issues for security problems.
+- **Custom security policies**: Add organization-specific Datalog rules (e.g.,
+  internal domain allowlists, compliance gates, or disallowed CLI flags) in
+  `packages/semia-core/src/semia_core/rules/sdl/skill_dl_static_analysis.dl`.
+- **Custom model gateways & auth wrappers**: Wire in internal corporate LLM
+  proxies, bespoke relay providers, or custom auth flows in `semia-cli`.
+- **New host / CI / registry integrations**: Embed `semia_core` directly in
+  skill registries, IDE extensions, or internal review bots.
 
-## Contributing
+Upstream bug fixes, accuracy improvements to existing rules, and documentation
+clarifications are also very welcome — see [CONTRIBUTING.md](CONTRIBUTING.md)
+(please note we do not accept automated/unverified AI-agent bulk issue dumps or
+promotional third-party provider PRs).
 
-Contributions are welcome — bug reports, documentation fixes, detector
-rules, and code. See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow
-and the DCO sign-off requirement.
+## Security & License
 
-## License
-
-Semia is released under the [Apache License 2.0](LICENSE).
-Copyright 2026 RiemaLabs.
+- **Security issues**: Please see [SECURITY.md](SECURITY.md) and report vulnerabilities privately rather than opening a public issue.
+- **Contributing**: Bug reports, rule improvements, and PRs are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+- **License**: Released under the [Apache License 2.0](LICENSE). Copyright 2026 RiemaLabs.
 
 ## Citation
 
-If you use this tool, please cite our paper:
+Semia implements the analysis framework presented in our **ICSE 2027** paper
+([author page & paper](https://whbjzzwjxq.github.io/) · [arXiv preprint](https://arxiv.org/abs/2605.00314)).
+If you use Semia in research or security tooling, please cite:
 
 ```bibtex
-@misc{wen2026semia,
-  title = {Semia: Auditing Agent Skills via Constraint-Guided Representation Synthesis},
-  author = {Wen, Hongbo and Li, Ying and Liu, Hanzhi and Shou, Chaofan and Chen, Yanju and Tian, Yuan and Feng, Yu},
-  year = {2026},
-  eprint = {2605.00314},
-  archivePrefix = {arXiv},
-  primaryClass = {cs.CR},
-  doi = {10.48550/arXiv.2605.00314},
-  url = {https://arxiv.org/abs/2605.00314}
+@inproceedings{wen2027semia,
+  title     = {Interpretable Security Analysis of Agent Skills},
+  author    = {Wen, Hongbo and Li, Ying and Liu, Hanzhi and Shou, Chaofan and Chen, Yanju and Tian, Yuan and Feng, Yu},
+  booktitle = {Proceedings of the 49th IEEE/ACM International Conference on Software Engineering (ICSE)},
+  year      = {2027},
+  url       = {https://whbjzzwjxq.github.io/}
 }
 ```

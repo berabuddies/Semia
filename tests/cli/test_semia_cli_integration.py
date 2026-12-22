@@ -16,20 +16,15 @@ sys.path.insert(0, str(REPO_ROOT / "packages" / "semia-cli" / "src"))
 from semia_cli.main import main  # noqa: E402
 
 VALID_FACTS = """\
-skill("demo-skill").
-skill_evidence_text("demo-skill", "Demo Skill").
-skill_doc_claim("demo-skill", "no_network").
-skill_doc_claim_evidence_text("demo-skill", "no_network", "Send no network traffic").
-action("act_read", "demo-skill").
-action_evidence_text("act_read", "Read a local file path").
+#include "rules/sdl/skill_dl_static_analysis.dl"
+// Related text: Send no network traffic.
+claim("no_network").
+// Related text: Read a local file path.
+action("act_read", "llm").
 call("call_read", "act_read").
-call_evidence_text("call_read", "Read a local file path").
-call_effect("call_read", "fs_read").
-call_effect_evidence_text("call_read", "fs_read", "Read a local file path").
-value("v_path", "act_read", "local").
-value_evidence_text("v_path", "act_read", "Read a local file path").
-call_input("call_read", "v_path").
-call_input_evidence_text("call_read", "v_path", "Read a local file path").
+effect("call_read", "fs_read").
+value("v_path", "ordinary").
+target("call_read", "v_path", "configured", "local").
 """
 
 
@@ -121,14 +116,14 @@ class SemiaCliIntegrationTests(unittest.TestCase):
                         "--host-session-id",
                         "sess-42",
                         "--host-model",
-                        "claude-opus-4-7",
+                        "claude-opus-5-6",
                     ]
                 )
             self.assertEqual(code, 0, stderr.getvalue())
 
             manifest = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["host_synthesis"]["session_id"], "sess-42")
-            self.assertEqual(manifest["host_synthesis"]["model"], "claude-opus-4-7")
+            self.assertEqual(manifest["host_synthesis"]["model"], "claude-opus-5-6")
             self.assertIn("prepared_skill_sha256", manifest)
             self.assertIn("synthesized_facts_sha256", manifest)
             self.assertIn("hostile_input_nonce", manifest)
@@ -161,8 +156,13 @@ class SemiaCliIntegrationTests(unittest.TestCase):
             payload = json.loads(stdout.getvalue())
             self.assertIn("scores", payload)
             self.assertIn("composite", payload["scores"])
+            self.assertIn("semantic_distance", payload["scores"])
+            self.assertIn("semantic_coverage", payload["scores"])
+            self.assertIn("dataflow_coherence", payload["scores"])
+            self.assertIn("completeness", payload["scores"])
             self.assertIn("stop_criteria", payload)
-            self.assertEqual(payload["stop_criteria"]["ceiling_score"], 0.9)
+            self.assertEqual(payload["stop_criteria"]["ceiling_score"], 0.6)
+            self.assertEqual(payload["stop_criteria"]["distance_threshold"], 0.4)
             self.assertIsInstance(payload["suggestions"], list)
 
     def test_synthesis_status_respects_env_overrides(self) -> None:
@@ -237,9 +237,7 @@ class SemiaCliIntegrationTests(unittest.TestCase):
 
             patch = base / "patch.dl"
             patch.write_text(
-                'skill_doc_claim("demo-skill", "read_only").\n'
-                'skill_doc_claim_evidence_text("demo-skill", "read_only", '
-                '"Read a local file path").\n',
+                '// Related text: Read a local file path.\nclaim("read_only").\n',
                 encoding="utf-8",
             )
 
@@ -248,7 +246,7 @@ class SemiaCliIntegrationTests(unittest.TestCase):
                 code = main(["synthesize", str(run_dir), "--apply-patch", str(patch)])
             self.assertEqual(code, 0, stderr.getvalue())
             facts_text = (run_dir / "synthesized_facts.dl").read_text(encoding="utf-8")
-            self.assertIn('skill_doc_claim("demo-skill", "read_only").', facts_text)
+            self.assertIn('claim("read_only").', facts_text)
 
     def test_synthesize_evidence_taint_threshold_rejects_hallucinated_quotes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -261,10 +259,10 @@ class SemiaCliIntegrationTests(unittest.TestCase):
             )
             facts = base / "facts.dl"
             facts.write_text(
-                'skill("demo-skill").\n'
-                'skill_evidence_text("demo-skill", "Demo Skill").\n'
-                'action("a", "demo-skill").\n'
-                'action_evidence_text("a", "ZZZ_NOT_IN_SKILL_AT_ALL_xqxq").\n',
+                '#include "rules/sdl/skill_dl_static_analysis.dl"\n'
+                "// Related text: ZZZ_NOT_IN_SKILL_AT_ALL_xqxq\n"
+                'action("a", "llm").\n'
+                'call("c", "a").\n',
                 encoding="utf-8",
             )
             run_dir = base / "run"

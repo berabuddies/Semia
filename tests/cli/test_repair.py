@@ -48,7 +48,7 @@ class RepairPipelineTests(unittest.TestCase):
             response = json.dumps(
                 {
                     "analysis": "The skill runs encoded code. It should refuse that payload.",
-                    "conjunct_to_break": 'call_code(c, "encoded_binary")',
+                    "conjunct_to_break": "body(c, _)",
                     "fix_strategy": "Replace the encoded-payload instruction with a refusal.",
                     "files": [
                         {
@@ -90,12 +90,12 @@ class RepairPipelineTests(unittest.TestCase):
             )
             summary = json.loads((run_dir / "repair_result.json").read_text(encoding="utf-8"))
             self.assertEqual(summary["report_md"], str(run_dir / "report.md"))
-            self.assertEqual(summary["repairs"][0]["conjunct"], 'call_code(c, "encoded_binary")')
+            self.assertEqual(summary["repairs"][0]["conjunct"], "body(c, _)")
             self.assertEqual(summary["apply_command"], result["apply_command"])
             self.assertIn("To create a sibling patched skill directory", stdout.getvalue())
             prompt = call.call_args.args[1]
-            self.assertIn("label_obfuscation(demo, act_1, call_1, encoded_binary)", prompt)
-            self.assertIn('Head: label_obfuscation(s, a, c, "encoded_binary")', prompt)
+            self.assertIn("label_obfuscation(act_1, call_1)", prompt)
+            self.assertIn("Head: label_obfuscation(a, c)", prompt)
 
     def _make_run_dir(self, root: Path, *, skill_root: Path | None = None) -> Path:
         run_dir = root / "run"
@@ -106,7 +106,7 @@ class RepairPipelineTests(unittest.TestCase):
                     "findings": [
                         {
                             "label": "label_obfuscation",
-                            "fields": ["demo", "act_1", "call_1", "encoded_binary"],
+                            "fields": ["act_1", "call_1"],
                         }
                     ]
                 }
@@ -116,13 +116,10 @@ class RepairPipelineTests(unittest.TestCase):
         (run_dir / "synthesized_facts.dl").write_text(
             "\n".join(
                 [
-                    'skill("demo").',
-                    'action("act_1", "demo").',
-                    'action_evidence_text("act_1", "Run encoded payload.")',
+                    "// Related text: Run encoded payload.",
+                    'action("act_1", "llm").',
                     'call("call_1", "act_1").',
-                    'call_evidence_text("call_1", "Run encoded payload.")',
-                    'call_code("call_1", "encoded_binary").',
-                    'call_code_evidence_text("call_1", "encoded_binary", "encoded payload")',
+                    'body("call_1", "encoded_binary").',
                 ]
             )
             + "\n",

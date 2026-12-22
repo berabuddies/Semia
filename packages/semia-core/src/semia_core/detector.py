@@ -28,6 +28,7 @@ from pathlib import Path
 from .artifacts import DetectorResult, Finding
 from .datalog_eval import EvalResult, ParseError, run_evaluator
 from .datalog_eval.engine import EvalError
+from .schema import LABEL_DESCRIPTIONS, LABEL_SEVERITY
 
 
 def find_souffle_binary() -> str | None:
@@ -144,8 +145,21 @@ def _read_findings(output_dir: Path) -> list[Finding]:
     findings: list[Finding] = []
     for csv_path in sorted(output_dir.glob("label_*.csv")):
         label = csv_path.stem
+        short = label.removeprefix("label_")
+        severity = LABEL_SEVERITY.get(short, "warning")
+        desc = LABEL_DESCRIPTIONS.get(short, "")
         with csv_path.open(newline="", encoding="utf-8") as handle:
             reader = csv.reader(handle, delimiter="\t")
             for row in reader:
-                findings.append(Finding(label=label, fields=tuple(row)))
+                if not row:
+                    continue
+                msg = f"{desc} [{', '.join(row)}]" if desc else ""
+                findings.append(
+                    Finding(
+                        label=label,
+                        fields=tuple(row),
+                        severity=severity,
+                        message=msg,
+                    )
+                )
     return findings

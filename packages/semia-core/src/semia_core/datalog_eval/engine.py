@@ -128,16 +128,14 @@ def _evaluate_stratum(
     _check_tuple_budget(derived_count, max_derived_tuples)
     while True:
         _check_timeout(deadline)
-        snapshot: dict[str, set[tuple[str, ...]]] = {
-            rel: frozenset(rows) for rel, rows in db.items()
-        }
+        snapshot: dict[str, set[tuple[str, ...]]] = {rel: set(rows) for rel, rows in db.items()}
         derived_any = False
         for rule in rules:
             _check_timeout(deadline)
             target = db.setdefault(rule.head.relation, set())
             for binding in _match_body(rule.body, snapshot, deadline):
                 tup = _ground_args(rule.head.args, binding)
-                if tup not in target:
+                if tup is not None and tup not in target:
                     target.add(tup)
                     derived_count += 1
                     _check_tuple_budget(derived_count, max_derived_tuples)

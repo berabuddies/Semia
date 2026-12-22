@@ -4,12 +4,12 @@
 #
 # Pre-commit hook: rebuild plugin zipapps when bundled src has changed.
 #
-# Runs `make bundle-plugins` and then checks whether any .pyz file under
-# packages/semia-plugins/*/bin/ now differs from the working tree's
-# previously-committed bytes. If so, the hook fails the commit and tells
-# the user to re-stage the regenerated bundles — mirroring how ruff's
-# --fix mode and `mixed-line-ending --fix=lf` behave: the fix lands in
-# the working tree, the commit aborts, the user re-stages and retries.
+# Runs `make bundle-plugins` and checks whether any .pyz file under
+# packages/semia-plugins/*/bin/ actually changed bytes on disk. During
+# `git commit`, pre-commit stashes unstaged files first, so forgetting to
+# stage updated `.pyz` files causes `make bundle-plugins` to rewrite them
+# and fail with re-stage instructions; during `pre-commit run --all-files`
+# locally or in CI, an up-to-date working tree passes cleanly.
 #
 # Triggered (per .pre-commit-config.yaml) only when files under
 #   packages/semia-cli/src/
@@ -22,9 +22,19 @@ set -euo pipefail
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
-make bundle-plugins >/dev/null
+snapshot_hashes() {
+    python3 - <<'PY'
+import hashlib, pathlib
+for p in sorted(pathlib.Path("packages/semia-plugins").glob("*/bin/*.pyz")):
+    print(f"{p.as_posix()}:{hashlib.sha256(p.read_bytes()).hexdigest()}")
+PY
+}
 
-if ! git diff --quiet -- 'packages/semia-plugins/*/bin/*.pyz'; then
+BEFORE="$(snapshot_hashes)"
+make bundle-plugins >/dev/null
+AFTER="$(snapshot_hashes)"
+
+if [ "$BEFORE" != "$AFTER" ]; then
     cat >&2 <<'EOF'
 
 ──────────────────────────────────────────────────────────────────────

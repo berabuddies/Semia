@@ -10,8 +10,9 @@ Supported surface:
 - ``.type Alias <: symbol`` aliases (recorded but unused at runtime).
 - Facts: ``pred("a", "b", 3).``
 - Rules: ``head(args) :- body.`` with body literals separated by ``,``.
-- Body literals: positive ``pred(args)``, negative ``!pred(args)``, equality
-  ``x = y`` / disequality ``x != y``, and the builtin ``contains("sub", v)``.
+- Body literals: positive ``pred(args)``, negative ``!pred(args)``, negated
+  parenthesized conjunctions/disjunctions ``!(a, b)``, equality ``x = y`` /
+  disequality ``x != y``, and the builtin ``contains("sub", v)``.
 - Disjunction in body: ``(a; b; c)`` — expanded into multiple rules at parse time.
 - ``_`` wildcard variables (each occurrence is fresh).
 - Line comments ``//`` and block comments ``/* */``.
@@ -76,7 +77,8 @@ def parse_dl_file(path: Path | str) -> Program:
 
     program = Program()
     anon_counter: list[int] = [0]
-    _load(Path(path), program, set(), anon_counter)
+    neg_counter: list[int] = [0]
+    _load(Path(path), program, set(), anon_counter, neg_counter)
     return program
 
 
@@ -85,17 +87,24 @@ def parse_dl_text(text: str, *, base_dir: Path | None = None) -> Program:
 
     program = Program()
     anon_counter: list[int] = [0]
-    _consume_text(text, base_dir or Path.cwd(), program, set(), anon_counter)
+    neg_counter: list[int] = [0]
+    _consume_text(text, base_dir or Path.cwd(), program, set(), anon_counter, neg_counter)
     return program
 
 
-def _load(path: Path, program: Program, seen: set[Path], anon_counter: list[int]) -> None:
+def _load(
+    path: Path,
+    program: Program,
+    seen: set[Path],
+    anon_counter: list[int],
+    neg_counter: list[int],
+) -> None:
     resolved = path.resolve()
     if resolved in seen:
         return
     seen.add(resolved)
     text = resolved.read_text(encoding="utf-8")
-    _consume_text(text, resolved.parent, program, seen, anon_counter)
+    _consume_text(text, resolved.parent, program, seen, anon_counter, neg_counter)
 
 
 def _consume_text(
@@ -104,6 +113,7 @@ def _consume_text(
     program: Program,
     seen: set[Path],
     anon_counter: list[int],
+    neg_counter: list[int],
 ) -> None:
     text = _strip_comments(text)
     body_lines: list[str] = []
@@ -116,7 +126,7 @@ def _consume_text(
             match = re.match(r'^#include\s+"([^"]+)"\s*$', line)
             if not match:
                 raise ParseError(f"malformed include directive: {raw!r}")
-            _load((base_dir / match.group(1)), program, seen, anon_counter)
+            _load((base_dir / match.group(1)), program, seen, anon_counter, neg_counter)
             body_lines.append("")
             continue
         if line.startswith("."):
@@ -127,7 +137,7 @@ def _consume_text(
 
     body = "\n".join(body_lines)
     for stmt in _split_statements(body):
-        _parse_statement(stmt, program, anon_counter)
+        _parse_statement(stmt, program, anon_counter, neg_counter)
 
 
 def _parse_directive(line: str, program: Program) -> None:
@@ -254,7 +264,17 @@ def _fresh_anon(anon_counter: list[int]) -> str:
     return f"_anon_{anon_counter[0]}"
 
 
-def _parse_statement(stmt: str, program: Program, anon_counter: list[int]) -> None:
+def _fresh_neg_pred(neg_counter: list[int]) -> str:
+    neg_counter[0] += 1
+    return f"_neg_conj_{neg_counter[0]}"
+
+
+def _parse_statement(
+    stmt: str,
+    program: Program,
+    anon_counter: list[int],
+    neg_counter: list[int],
+) -> None:
     arrow = _find_arrow(stmt)
     if arrow < 0:
         atom = _parse_atom(stmt, anon_counter)
@@ -267,7 +287,13 @@ def _parse_statement(stmt: str, program: Program, anon_counter: list[int]) -> No
     head = _parse_atom(head_text, anon_counter)
     if head.negated or head.kind != "rel":
         raise ParseError(f"rule head must be a positive relation: {head_text!r}")
-    for body_tuple in _expand_disjunctions(body_text, anon_counter):
+    for body_tuple in _expand_disjunctions(
+        body_text,
+        program,
+        anon_counter,
+        neg_counter,
+        head_vars=_named_vars_in_atoms((head,)),
+    ):
         program.rules.append(Rule(head=head, body=body_tuple))
 
 
@@ -304,30 +330,199 @@ def _find_arrow(stmt: str) -> int:
     return -1
 
 
-def _expand_disjunctions(body_text: str, anon_counter: list[int]) -> list[tuple[Atom, ...]]:
+def _is_negated_group(piece: str) -> bool:
+    if not piece.startswith("!"):
+        return False
+    rest = piece[1:].strip()
+    if not _is_enclosed_parens(rest):
+        return False
+    inner = rest[1:-1]
+    return len(_split_top_level(inner, ",")) > 1 or len(_split_top_level(inner, ";")) > 1
+
+
+def _is_enclosed_parens(text: str) -> bool:
+    if not (text.startswith("(") and text.endswith(")")):
+        return False
+    paren = 0
+    in_quote = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = False
+            i += 1
+            continue
+        if ch == '"':
+            in_quote = True
+            i += 1
+            continue
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren -= 1
+            if paren == 0 and i < n - 1:
+                return False
+        i += 1
+    return paren == 0
+
+
+def _named_vars_in_atoms(atoms: tuple[Atom, ...]) -> set[str]:
+    names: set[str] = set()
+    for atom in atoms:
+        for term in atom.args:
+            if term.is_var and not term.value.startswith("_anon_"):
+                names.add(term.value)
+    return names
+
+
+def _bound_vars_left_to_right(atoms: tuple[Atom, ...]) -> set[str]:
+    bound: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for atom in atoms:
+            if atom.kind == "rel" and not atom.negated:
+                for term in atom.args:
+                    if term.is_var and term.value not in bound:
+                        bound.add(term.value)
+                        changed = True
+            elif atom.kind == "builtin" and atom.relation == "eq":
+                left, right = atom.args
+                left_known = (not left.is_var) or (left.value in bound)
+                right_known = (not right.is_var) or (right.value in bound)
+                if left.is_var and not left_known and right_known:
+                    bound.add(left.value)
+                    changed = True
+                elif right.is_var and not right_known and left_known:
+                    bound.add(right.value)
+                    changed = True
+    return bound
+
+
+def _expand_disjunctions(
+    body_text: str,
+    program: Program,
+    anon_counter: list[int],
+    neg_counter: list[int],
+    *,
+    head_vars: set[str] | None = None,
+) -> list[tuple[Atom, ...]]:
     """Return a list of body conjunctions, one per disjunctive choice."""
 
+    top_semi = _split_top_level(body_text, ";")
+    if len(top_semi) > 1:
+        merged: list[tuple[Atom, ...]] = []
+        for branch in top_semi:
+            merged.extend(
+                _expand_disjunctions(
+                    branch.strip(),
+                    program,
+                    anon_counter,
+                    neg_counter,
+                    head_vars=head_vars,
+                )
+            )
+        return merged
+
     chunks = _split_top_level(body_text, ",")
-    options_per_chunk: list[list[Atom]] = []
+    raw_slots: list[list[tuple[Atom, ...]] | str] = []
+    outer_positive_atoms: list[Atom] = []
+    outer_vars: set[str] = set(head_vars or ())
+
     for chunk in chunks:
         piece = chunk.strip()
-        if piece.startswith("(") and piece.endswith(")") and _is_disjunction(piece):
+        if _is_negated_group(piece):
+            raw_slots.append(piece[1:].strip()[1:-1])
+        elif _is_enclosed_parens(piece) and _is_disjunction(piece):
             inner = piece[1:-1]
-            disjuncts = [
-                _parse_body_atom(p.strip(), anon_counter) for p in _split_top_level(inner, ";")
-            ]
-            options_per_chunk.append(disjuncts)
+            branch_tuples: list[tuple[Atom, ...]] = []
+            for branch in _split_top_level(inner, ";"):
+                branch_tuples.extend(
+                    _expand_disjunctions(branch.strip(), program, anon_counter, neg_counter)
+                )
+            for bt in branch_tuples:
+                outer_vars.update(_named_vars_in_atoms(bt))
+            raw_slots.append(branch_tuples)
         else:
-            options_per_chunk.append([_parse_body_atom(piece, anon_counter)])
+            atom = _parse_body_atom(piece, anon_counter)
+            outer_vars.update(_named_vars_in_atoms((atom,)))
+            if atom.kind == "rel" and not atom.negated:
+                outer_positive_atoms.append(atom)
+            raw_slots.append([(atom,)])
+
+    resolved_slots: list[list[tuple[Atom, ...]]] = []
+    for slot in raw_slots:
+        if not isinstance(slot, str):
+            resolved_slots.append(slot)
+            continue
+        inner_branches = _expand_disjunctions(slot, program, anon_counter, neg_counter)
+        inner_vars: set[str] = set()
+        for bt in inner_branches:
+            inner_vars.update(_named_vars_in_atoms(bt))
+        shared = tuple(sorted(outer_vars & inner_vars))
+        aux_name = _fresh_neg_pred(neg_counter)
+        program.decls[aux_name] = shared
+        aux_head = Atom(
+            relation=aux_name,
+            args=tuple(Term.variable(v) for v in shared),
+            negated=False,
+            kind="rel",
+        )
+        for bt in inner_branches:
+            bound_in_bt = _bound_vars_left_to_right(bt)
+            missing = set(shared) - bound_in_bt
+            prefix_atoms: list[Atom] = []
+            if missing:
+                for pos in outer_positive_atoms:
+                    pos_vars = _named_vars_in_atoms((pos,))
+                    if pos_vars & missing:
+                        masked_args = tuple(
+                            Term.variable(t.value)
+                            if (t.is_var and t.value in shared)
+                            else (Term.variable(_fresh_anon(anon_counter)) if t.is_var else t)
+                            for t in pos.args
+                        )
+                        prefix_atoms.append(
+                            Atom(relation=pos.relation, args=masked_args, negated=False, kind="rel")
+                        )
+            ordered_bt = _order_atoms_for_safety(tuple(prefix_atoms) + bt)
+            program.rules.append(Rule(head=aux_head, body=ordered_bt))
+        neg_atom = Atom(
+            relation=aux_name,
+            args=tuple(Term.variable(v) for v in shared),
+            negated=True,
+            kind="rel",
+        )
+        resolved_slots.append([(neg_atom,)])
 
     result: list[tuple[Atom, ...]] = [()]
-    for options in options_per_chunk:
+    for options in resolved_slots:
         new_result: list[tuple[Atom, ...]] = []
         for prefix in result:
             for opt in options:
-                new_result.append(prefix + (opt,))
+                new_result.append(prefix + opt)
         result = new_result
     return result
+
+
+def _order_atoms_for_safety(atoms: tuple[Atom, ...]) -> tuple[Atom, ...]:
+    """Ensure positive relation atoms precede builtins/negations that read their vars."""
+
+    pos_rels = [a for a in atoms if a.kind == "rel" and not a.negated]
+    eq_consts = [
+        a
+        for a in atoms
+        if a.kind == "builtin"
+        and a.relation == "eq"
+        and (not a.args[0].is_var or not a.args[1].is_var)
+    ]
+    others = [a for a in atoms if a not in pos_rels and a not in eq_consts]
+    return tuple(pos_rels + eq_consts + others)
 
 
 def _is_disjunction(piece: str) -> bool:

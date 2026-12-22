@@ -19,11 +19,10 @@ the host CLI's config):
 - ``codex`` — pipes the prompt into ``codex exec``.
 - ``claude`` — pipes the prompt into ``claude --print``.
 
-The **model** is a free-form string (``gpt-5.5``, ``gpt-5.4``,
-``gpt-5.3-codex``, ``deepseek-v4``, ``claude-opus-4-7``,
-``claude-opus-4-6``, …). Semia does not validate the model name; that is
-the endpoint or CLI's job. The default depends on provider — see
-:func:`default_model`.
+The **model** is a free-form string (``gpt-6.3-astra``, ``gpt-6.2-sol``,
+``claude-opus-5-6``, ``claude-sonnet-5-6``, ``deepseek-v4``, …). Semia does not
+validate the model name; that is the endpoint or CLI's job. The default depends
+on provider — see :func:`default_model`.
 """
 
 from __future__ import annotations
@@ -60,12 +59,12 @@ SUPPORTED_PROVIDERS = HTTP_PROVIDERS + CLI_PROVIDERS
 
 DEFAULT_PROVIDER = PROVIDER_RESPONSES
 
-# Per-provider default model. ``responses`` uses a forward-looking sentinel;
-# any provider can be overridden with ``--model`` or ``SEMIA_LLM_MODEL``.
-# ``codex`` has no default — when omitted, the host CLI picks.
-DEFAULT_MODEL_RESPONSES = "gpt-5.5"
-DEFAULT_MODEL_ANTHROPIC = "claude-opus-4-7"
-DEFAULT_MODEL_CLAUDE = "claude-opus-4-7"
+# Per-provider default frontier models. Any provider can be overridden with
+# ``--model`` or ``SEMIA_LLM_MODEL``. ``codex`` has no default — when omitted,
+# the host CLI picks its configured model.
+DEFAULT_MODEL_RESPONSES = "gpt-6.3-astra"
+DEFAULT_MODEL_ANTHROPIC = "claude-opus-5-6"
+DEFAULT_MODEL_CLAUDE = "claude-opus-5-6"
 DEFAULT_MODEL_CODEX: str | None = None
 
 # Top-level default exported for callers that just want "some default".
@@ -82,7 +81,10 @@ DEFAULT_SYNTHESIS_MAX_RETRIES = 3
 DEFAULT_PLATEAU_MIN_IMPROVEMENT = 0.01
 DEFAULT_PLATEAU_PATIENCE = 3
 DEFAULT_MAX_DOC_BYTES = 2 * 1024 * 1024
-DEFAULT_SYNTHESIS_CEILING = 0.9
+# ICSE 2027 CGRS stopping threshold: semantic distance d < delta = 0.4,
+# which corresponds to composite score >= 1 - delta = 0.6.
+DEFAULT_DISTANCE_THRESHOLD = 0.4
+DEFAULT_SYNTHESIS_CEILING = 0.6
 DEFAULT_SCORE_WEIGHTS = (0.5, 0.3, 0.2)
 SYNTHESIZED_FACTS = "synthesized_facts.dl"
 SYNTHESIS_METADATA = "synthesis_metadata.json"
@@ -124,10 +126,23 @@ class SynthesisSettings:
     max_doc_bytes: int
     ceiling: float
     score_weights: tuple[float, float, float]
+    weights_overridden: bool = False
+
+    @property
+    def distance_threshold(self) -> float:
+        return round(max(0.0, 1.0 - self.ceiling), 6)
 
     @classmethod
     def from_env(cls) -> SynthesisSettings:
         load_dotenv()
+        if os.environ.get("SEMIA_SYNTHESIS_CEILING") is not None:
+            ceiling = _env_float("SEMIA_SYNTHESIS_CEILING", DEFAULT_SYNTHESIS_CEILING)
+        elif os.environ.get("SEMIA_SYNTHESIS_DISTANCE_THRESHOLD") is not None:
+            dist = _env_float("SEMIA_SYNTHESIS_DISTANCE_THRESHOLD", DEFAULT_DISTANCE_THRESHOLD)
+            ceiling = max(0.0, min(1.0, 1.0 - dist))
+        else:
+            ceiling = DEFAULT_SYNTHESIS_CEILING
+        weights_overridden = bool(os.environ.get("SEMIA_SYNTHESIS_SCORE_WEIGHTS"))
         return cls(
             iterations=_env_int("SEMIA_SYNTHESIS_N_ITERATIONS", DEFAULT_SYNTHESIS_ITERATIONS),
             max_retries=_env_int("SEMIA_SYNTHESIS_MAX_RETRIES", DEFAULT_SYNTHESIS_MAX_RETRIES),
@@ -138,8 +153,9 @@ class SynthesisSettings:
             ),
             plateau_patience=_env_int("SEMIA_SYNTHESIS_PLATEAU_PATIENCE", DEFAULT_PLATEAU_PATIENCE),
             max_doc_bytes=_env_int("SEMIA_SYNTHESIS_MAX_DOC_BYTES", DEFAULT_MAX_DOC_BYTES),
-            ceiling=_env_float("SEMIA_SYNTHESIS_CEILING", DEFAULT_SYNTHESIS_CEILING),
+            ceiling=ceiling,
             score_weights=_env_weights("SEMIA_SYNTHESIS_SCORE_WEIGHTS", DEFAULT_SCORE_WEIGHTS),
+            weights_overridden=weights_overridden,
         )
 
 
@@ -278,10 +294,7 @@ def _env_float(name: str, default: float) -> float:
 
 
 def _env_weights(name: str, default: tuple[float, float, float]) -> tuple[float, float, float]:
-    """Parse a ``match,support,reference`` triplet of comma-separated floats.
-
-    Falls back to ``default`` on missing or malformed input.
-    """
+    """Parse a ``match,support,reference`` triplet of comma-separated floats."""
 
     load_dotenv()
     raw = os.environ.get(name)

@@ -20,17 +20,18 @@ tests/
 
 ```bash
 git clone https://github.com/berabuddies/Semia
-cd semia
-python3 -m venv --clear .venv
+cd Semia
+uv venv --seed --clear .venv
+uv pip install --python .venv/bin/python -e . --group dev
 source .venv/bin/activate
-python -m pip install -e .
-python -m pip install pre-commit
 pre-commit install
 pre-commit run --all-files     # establish a clean baseline
 
 make help            # list targets
-make check           # compile + tests + manifest validation
-make build           # package metadata check
+make check           # compile + tests + manifest & plugin skill validation
+make lint            # ruff check + ruff format --check
+make types           # mypy type check
+make build           # wheel + sdist build, twine check, and sdist allowlist check
 make release-check   # full pre-release gate
 ```
 

@@ -19,6 +19,8 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Security",
     "Topic :: Software Development :: Quality Assurance",
 ]
@@ -41,6 +43,7 @@ dev = [
     "build",        # `make dist-build`
     "twine",        # `make twine-check`
     "mypy",         # `make types`
+    "ruff",         # `make lint`
 ]
 
 [tool.ruff]
@@ -76,10 +79,8 @@ quote-style = "double"
 indent-style = "space"
 
 [tool.mypy]
-# Type check baseline. Permissive on purpose so existing code lands as a
-# baseline and the CI step that runs `make types` is non-blocking initially.
-# Tighten incrementally (e.g. flip `disallow_untyped_defs` to true) as type
-# coverage grows. Run locally with `make types`.
+# Type check gate enforced in CI via `make types`. Tighten incrementally
+# (e.g. `disallow_untyped_defs = true`) as type annotations expand.
 python_version = "3.11"
 mypy_path = "packages/semia-core/src:packages/semia-cli/src"
 namespace_packages = true

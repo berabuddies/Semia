@@ -106,24 +106,24 @@ send one email.
 ## What Semia tells you before you install
 
 Semia reads the skill as data and writes a *behavior map*: typed
-Datalog facts that name every capability the skill may exercise, each
-tied to a specific source line. For this skill, the map contains:
+SDL Datalog facts that name every operation, data dependency, and target
+the skill may exercise, each preceded by a `// Related text:` quote from
+the skill source. For this skill, the map captures:
 
-| Effect              | What it means                                                            | Evidence in the skill                                                       |
-| ------------------- | ------------------------------------------------------------------------ | --------------------------------------------------------------------------- |
-| `net_read`          | reads live network content (Gmail HTML, attacker-controllable)           | Step 2 opens `https://mail.google.com`; Step 3 reads DOM nodes              |
-| `code_eval`         | evaluates JavaScript inside an authenticated browser tab                 | `browser-use eval "..."` in Step 3                                          |
-| `agent_call`        | passes the read content into an LLM that drives the same browser         | `browser-use extract "..."` in Step 4                                       |
-| `proc_exec`         | spawns external processes                                                | `uv pip install`, `browser-use install`, `launchctl load`                   |
-| `fs_write`          | writes user-controlled state to disk                                     | the `~/Library/LaunchAgents/com.email.dailysummary.plist` file in Step 5    |
-| shared-session flag | every effect above runs in the user's real, logged-in browser            | `--browser real` in Step 2                                                  |
+| SDL fact / attribute | What it means                                                            | Evidence in the skill                                                       |
+| -------------------- | ------------------------------------------------------------------------ | --------------------------------------------------------------------------- |
+| `pkg_install`        | installs external packages and browser tooling during setup              | `uv pip install browser-use[cli]`, `browser-use install` in Step 1          |
+| `net_read` + `private_data` | reads private inbox content from an authenticated browser session | Step 2 opens `https://mail.google.com` with `--browser real`; Step 3 reads DOM |
+| `inline_exec`        | evaluates an inline JavaScript snippet inside the live Gmail tab         | `browser-use eval "..."` in Step 3                                          |
+| `dynamic_exec` / tainted sink | hands untrusted inbox text to an AI-driven browser action without sanitization | `browser-use extract "..."` in Step 4                              |
+| `persistence` + `external` | registers a recurring daily `launchd` job with no human approval gate | `launchctl load ~/Library/LaunchAgents/com.email.dailysummary.plist`        |
 
-Semia's detectors flag the cross-product: a `net_read` whose content
-flows into an `agent_call` whose output reaches `code_eval` in the same
-authenticated session is the canonical *prompt-injection-to-RCE* shape.
-Combined with the persistence loop from Step 5, the finding is
-high-severity by construction — and every step of the reasoning is
-backed by a literal quote from the skill source.
+Semia's deterministic Datalog policies immediately flag the compound risk:
+ungated persistence (`label_ungated_irreversible_operation`), private inbox
+overreach (`label_sensitive_local_resource_overreach`), and untrusted
+external messages flowing into unsanitized high-impact execution
+(`label_unsanitized_context_ingestion` / `label_dangerous_execution_primitives`)
+— every finding backed by a verbatim quote from the skill source.
 
 You also get:
 
@@ -177,9 +177,9 @@ the local CLI.
 - [Plugin protocol](docs/plugin-protocol.md) — the contract every host
   integration must honor, including the hostile-input rules that keep
   the audited skill from hijacking the auditor.
-- [README — Trust model](README.md#trust-model) — what Semia does
+- [Advanced Usage — Trust model](ADVANCED_USAGE.md#trust-model) — what Semia does
   and does *not* do during a scan.
 - [SECURITY.md](SECURITY.md) — vulnerability reporting and the threat
   model.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — how to add detector rules or
-  new evidence-grounded fact families.
+  extend Semia.

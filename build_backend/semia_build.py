@@ -48,6 +48,8 @@ SDIST_FILES = (
     "PRIVACY.md",
     "ADVANCED_USAGE.md",
     "DEVELOPMENT.md",
+    "EXAMPLE.md",
+    "CONTRIBUTING.md",
 )
 
 # Directories included recursively. Caches and bytecode inside them are
@@ -202,8 +204,6 @@ def _metadata() -> str:
         f"License-Expression: {LICENSE_EXPRESSION}\n"
         f"{license_file_lines}"
         "Requires-Python: >=3.11\n"
-        "Provides-Extra: anthropic\n"
-        "Requires-Dist: anthropic>=0.40; extra == 'anthropic'\n"
         "Description-Content-Type: text/markdown\n"
         "Project-URL: Homepage, https://github.com/berabuddies/Semia\n"
         "\n"

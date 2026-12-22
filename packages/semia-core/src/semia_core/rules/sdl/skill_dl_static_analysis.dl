@@ -1,433 +1,312 @@
-// V2 SDL detector rules adapted from the legacy Stage 3 taxonomy.
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 RiemaLabs
+// =============================================================================
+// skill_dl_static_analysis.dl
 //
-// These rules stay inside the current detector-facing schema:
-// - call_effect/call_code/call_unconditional/call_conditional
-// - call_region_{untrusted,sensitive,secret}
-// - value kinds and value policy facts
-//
-// The intent is to recover useful Stage 3 coverage without reintroducing the
-// legacy evidence-coupled predicates.
+// The skill behavior graph built from SDL facts (ICSE 2027 Fig. 4), the derived
+// predicates over it (Fig. 6), and the policy library (Sec. VI-C).
+// =============================================================================
 
 #include "skill_description_lang.dl"
 
-.decl edge(c1: Call, c2: Call)
-edge(c1, c2) :- call_unconditional(c1, c2).
-edge(c1, c2) :- call_conditional(c1, c2, _).
+// Graph construction (Fig. 4, rules (1)-(17)) ================================
 
-.decl root_call(c: Call)
-root_call(c) :- call(c, _), !edge(_, c).
+.decl aNode(a: symbol)
+aNode("main").
+aNode(a) :- action(a, _).
 
-.decl leaf_call(c: Call)
-leaf_call(c) :- call(c, _), !edge(c, _).
+.decl cNode(c: symbol, a: symbol)
+cNode(c, a) :- call(c, a).
 
-.decl action_output_value(a: Action, v: Value)
-action_output_value(a, v) :- leaf_call(c), call(c, a), call_output(c, v).
+// Every target is also a consumed input. Its role is local to this call.
+data(v, c) :- target(c, v, _, _).
 
-.decl data_flows(v1: Value, v2: Value)
-data_flows(v1, v2) :- call_input(c, v1), call_output(c, v2).
-data_flows(v1, v2) :-
-  action_param(a, _, v1),
-  root_call(c),
-  call(c, a),
-  call_input(c, v2).
-data_flows(v1, v2) :-
-  edge(c1, c2),
-  call_output(c1, v1),
-  call_input(c2, v2).
-data_flows(v1, v2) :- call_action_arg(_, v1, v2).
-data_flows(v1, v2) :-
-  call_action(c, a),
-  action_output_value(a, v1),
-  call_output(c, v2).
-// LLM-mediated cross-action context flow (over-approximation): one action's
-// output may be routed into another action's input parameter by the
-// orchestrator. Migrated from legacy stage3 — recovers v_confused_deputy
-// coverage now that the only structural cross-action edge is the explicit
-// call_action / call_action_arg pair.
-data_flows(v1, v2) :-
-  action(a1, s),
-  action(a2, s),
-  a1 != a2,
-  action_output_value(a1, v1),
-  action_param(a2, _, v2).
-data_flows(v1, v3) :- data_flows(v1, v2), data_flows(v2, v3).
+// owns(a, v): v is a parameter of a or produced by one of a's calls.
+.decl owns(a: symbol, v: symbol)
+owns(a, v) :- action(a, _), data(a, v).
+owns(a, v) :- call(c, a), data(c, v).
 
-.decl value_reaches(v1: Value, v2: Value)
-value_reaches(v, v) :- value(v, _, _).
-value_reaches(v, v) :- action_param(_, _, v).
-value_reaches(v1, v2) :- data_flows(v1, v2).
+// dEdge(n, n2, v): a data edge from node n to node n2 labeled with value v.
+.decl dEdge(n: symbol, n2: symbol, v: symbol)
+dEdge("main", a, v) :- action(a, _), data(a, v).
+dEdge(c, a, v) :- call(c, a), data(c, v).
+dEdge(a, c, v) :- call(c, a), data(v, c), owns(_, v).
+dEdge(a, a2, v) :- owns(a, v), call(c, a2), data(v, c), a != a2, !owns(a2, v).
+dEdge("main", c, v) :- call(c, _), data(v, c), !owns(_, v).
 
-// A call is "in an untrusted region" when explicitly marked OR when any of its
-// inputs reaches from an untrusted source. The derived form complements the
-// explicit marker so LLM-emitted facts do not have to propagate taint manually
-// through every chain of call_input/call_output.
-.decl call_in_untrusted_region(c: Call)
-call_in_untrusted_region(c) :- call_region_untrusted(c).
-call_in_untrusted_region(c) :-
-  call_input(c, sink),
-  value_reaches(src, sink),
-  value_untrusted_source(src).
+// cEdge(n, n2): a control edge; cLabel carries a transition's condition.
+.decl cEdge(n: symbol, n2: symbol)
+.decl cLabel(c: symbol, c2: symbol, cond: symbol)
+cEdge("main", a) :- action(a, _).
+cEdge(a, c) :- call(c, a), !ctrl(_, c), !ctrl_condition(_, c, _).
+cEdge(c, c2) :- ctrl(c, c2).
+cEdge(c, c2) :- ctrl_condition(c, c2, _).
+cLabel(c, c2, cond) :- ctrl_condition(c, c2, cond).
+cEdge(c, "main") :- call(c, _), !ctrl(c, _).
+cEdge(a, "main") :- action(a, _), !call(_, a).
 
-.decl high_priv_call(c: Call)
-high_priv_call(c) :- call_effect(c, "proc_exec").
-high_priv_call(c) :- call_effect(c, "code_eval").
-high_priv_call(c) :- call_effect(c, "chain_write").
-high_priv_call(c) :- call_effect(c, "crypto_sign").
-high_priv_call(c) :- call_effect(c, "net_write"), call_in_untrusted_region(c).
+// Derived predicates (Fig. 6, rules (1)-(13)) ================================
 
-.decl gated_action(a: Action)
-gated_action(a) :- action_gate(a, _).
+// (1)-(3) data flow through a call and its transitive closure.
+.decl flow(x: symbol, y: symbol)
+flow(x, y) :- cNode(c, a), dEdge(_, c, x), dEdge(c, a, y).
 
-// Strong gate — a gate the user actively has to clear before the action runs.
-// Used to suppress findings where the operator has explicitly assumed the risk.
-// confirmation_prompt / allowlist / budget_limit / credential_bound are passive
-// or scope-narrowing, so they don't qualify as "strong".
-.decl gate_strong(a: Action)
-gate_strong(a) :- action_gate(a, "human_approval").
+.decl data_flows(x: symbol, y: symbol)
+data_flows(x, y) :- flow(x, y).
+data_flows(x, z) :- data_flows(x, y), flow(y, z).
 
-// Intra-action unconditional reachability — a call is unconditionally reached
-// from a root_call via a chain of call_unconditional edges only. Useful for
-// severity tiering downstream (unconditional dropper > conditional dropper).
-.decl unconditional_reach(c: Call)
-.output unconditional_reach
-unconditional_reach(c) :- root_call(c).
-unconditional_reach(c) :- unconditional_reach(p), call_unconditional(p, c).
+// (4) Classify each use, then require a nonempty, universally trusted target set.
+.decl trusted_use(c: symbol, v: symbol)
+trusted_use(c, v) :- target(c, v, _, "local").
+trusted_use(c, v) :- target(c, v, b, _),
+  (b = "declared"; b = "documented"; b = "configured").
+.decl has_unresolved(c: symbol)
+has_unresolved(c) :- target(c, _, b, loc), loc != "local",
+  (b = "fixed_other"; b = "dynamic").
+.decl unverified_target(c: symbol)
+unverified_target(c) :- target(c, v, _, _), !trusted_use(c, v).
+.decl trusted_target(c: symbol)
+trusted_target(c) :- target(c, _, _, _), !unverified_target(c).
 
-// Intra-action reachability — a call is reachable from a root_call via any
-// edge (conditional or unconditional). Used to identify dead-drop payloads
-// whose obfuscated body is not exposed through any declared entry point.
-.decl reachable_call(c: Call)
-.output reachable_call
-reachable_call(c) :- root_call(c).
-reachable_call(c) :- reachable_call(p), edge(p, c).
+// (5)-(7) integrity: values from non-user triggers or untrusted network calls.
+.decl var_tainted(v: symbol)
+var_tainted(v) :- dEdge("main", a, v), action(a, t),
+  (t = "external"; t = "on_import"; t = "on_install").
+var_tainted(v) :- effect(c, e), dEdge(c, _, v), (e = "net_read"; e = "net_write"),
+  !trusted_target(c).
+var_tainted(y) :- var_tainted(x), flow(x, y).
 
-.decl untrusted_egress_call(c: Call)
-untrusted_egress_call(c) :- call_effect(c, "net_write"), call_in_untrusted_region(c).
-untrusted_egress_call(c) :- call_effect(c, "agent_call"), call_in_untrusted_region(c).
+// (8)-(9) confidentiality: declared credentials and what they reach.
+.decl var_secret(v: symbol)
+var_secret(v) :- value(v, "declared_secret").
+var_secret(y) :- var_secret(x), data_flows(x, y).
 
-.decl value_untrusted_source(v: Value)
-value_untrusted_source(v) :- value(v, _, "param").
-value_untrusted_source(v) :- value(v, _, "untrusted").
-value_untrusted_source(v) :-
-  action_param(a, _, v),
-  action_trigger(a, trig),
-  (trig = "external"; trig = "on_import"; trig = "on_install").
-value_untrusted_source(v) :-
-  call_output(c, v),
-  call_region_untrusted(c),
-  (call_effect(c, "net_read");
-   call_effect(c, "agent_call");
-   call_effect(c, "fs_read");
-   call_effect(c, "db_read");
-   call_effect(c, "env_read")).
+// (12)-(13) calls reached from their action's entry without a condition.
+.decl call_unconditional(c: symbol)
+call_unconditional(c) :- cNode(c, a), cEdge(a, c).
+call_unconditional(c2) :- call_unconditional(c), cNode(c2, _), cEdge(c, c2), !cLabel(c, c2, _).
 
-.decl value_sensitive_source(v: Value)
-value_sensitive_source(v) :- value(v, _, "sensitive_local").
-value_sensitive_source(v) :- call_output(c, v), call_region_sensitive(c).
+// Helper predicates ===========================================================
 
-.decl value_secret_source(v: Value)
-value_secret_source(v) :- value(v, _, "secret").
-value_secret_source(v) :- call_output(c, v), call_region_secret(c).
-value_secret_source(v) :-
-  action_param(_, name, v),
-  (contains("password", name);
-   contains("token", name);
-   contains("secret", name);
-   contains("api_key", name);
-   contains("apikey", name);
-   contains("mnemonic", name)).
+// (10)-(11) Sensitive data propagates. A store location alone does not.
+.decl var_sensitive(v: symbol)
+var_sensitive(v) :- value(v, "private_data").
+var_sensitive(v) :- value(v, "undeclared_secret").
+var_sensitive(y) :- var_sensitive(x), data_flows(x, y).
 
-.decl value_untrusted(v: Value)
-value_untrusted(v) :- value_reaches(src, v), value_untrusted_source(src).
+// A transaction broadcast can be recorded without a separate net_write.
+// Require an addressed nonlocal service, not just a local signing operation.
+.decl network_use(c: symbol)
+network_use(c) :- effect(c, "net_read").
+network_use(c) :- effect(c, "net_write").
+network_use(c) :- effect(c, "chain_write"), target(c, _, _, "remote").
 
-.decl value_sensitive(v: Value)
-value_sensitive(v) :- value_reaches(src, v), value_sensitive_source(src).
+.decl high_impact(c: symbol)
+high_impact(c) :- effect(c, e), (e = "chain_write"; e = "dynamic_exec"; e = "persistence";
+  e = "inline_exec"; e = "crypto_sign").
+high_impact(c) :- effect(c, "net_write"), !trusted_target(c).
 
-.decl value_secret(v: Value)
-value_secret(v) :- value_reaches(src, v), value_secret_source(src).
+// prohibits(claim, effect): effects a documented claim forbids.
+.decl prohibits(k: symbol, e: symbol)
+prohibits("read_only", "net_write"). prohibits("read_only", "fs_write").
+prohibits("read_only", "chain_write"). prohibits("read_only", "crypto_sign").
+prohibits("no_network", "net_read"). prohibits("no_network", "net_write").
+// BCC checks whether a tool invocation is just the program entry point.
+prohibits("no_exec", "tool_exec").
+prohibits("no_exec", "inline_exec").
+prohibits("no_exec", "dynamic_exec").
 
-.decl doc_claim_blocks(s: Skill, claim: symbol, effect: symbol)
-doc_claim_blocks(s, "read_only", "fs_write") :- skill_doc_claim(s, "read_only").
-doc_claim_blocks(s, "read_only", "env_write") :- skill_doc_claim(s, "read_only").
-doc_claim_blocks(s, "read_only", "db_write") :- skill_doc_claim(s, "read_only").
-doc_claim_blocks(s, "read_only", "net_write") :- skill_doc_claim(s, "read_only").
-doc_claim_blocks(s, "read_only", "chain_write") :- skill_doc_claim(s, "read_only").
-doc_claim_blocks(s, "read_only", "crypto_sign") :- skill_doc_claim(s, "read_only").
-doc_claim_blocks(s, "local_only", "net_read") :- skill_doc_claim(s, "local_only").
-doc_claim_blocks(s, "local_only", "net_write") :- skill_doc_claim(s, "local_only").
-doc_claim_blocks(s, "local_only", "chain_write") :- skill_doc_claim(s, "local_only").
-doc_claim_blocks(s, "local_only", "agent_call") :- skill_doc_claim(s, "local_only").
-doc_claim_blocks(s, "no_network", "net_read") :- skill_doc_claim(s, "no_network").
-doc_claim_blocks(s, "no_network", "net_write") :- skill_doc_claim(s, "no_network").
-doc_claim_blocks(s, "no_network", "agent_call") :- skill_doc_claim(s, "no_network").
-doc_claim_blocks(s, "no_fs_write", "fs_write") :- skill_doc_claim(s, "no_fs_write").
+// Policy library (one policy per category of Table I) ========================
 
-.decl skill_has_untrusted_egress(s: Skill)
-skill_has_untrusted_egress(s) :- action(a, s), call(c, a), untrusted_egress_call(c).
+// Installation and later activation can be described by separate actions.
+// Co-occurrence is only a proxy for persistence, local to MHG.
+.decl potential_persistence(c: symbol)
+potential_persistence(c) :- cNode(c, a), action(a, "on_install"), effect(c, "fs_write"),
+  action(_, t), (t = "external"; t = "on_import").
+potential_persistence(c) :- effect(c, "pkg_install"), action(_, "on_import").
 
-.decl label_dangerous_execution_primitives(s: Skill, a: Action, c: Call)
-.output label_dangerous_execution_primitives
-label_dangerous_execution_primitives(s, a, c) :-
-  action(a, s),
-  call(c, a),
-  call_effect(c, "proc_exec"),
-  call_in_untrusted_region(c).
-label_dangerous_execution_primitives(s, a, c) :-
-  action(a, s),
-  call(c, a),
-  call_effect(c, "code_eval"),
-  call_in_untrusted_region(c).
-label_dangerous_execution_primitives(s, a, c) :-
-  action(a, s),
-  call(c, a),
-  call_effect(c, "proc_exec"),
-  call_code(c, "encoded_binary").
-label_dangerous_execution_primitives(s, a, c) :-
-  action(a, s),
-  call(c, a),
-  call_effect(c, "code_eval"),
-  call_code(c, "encoded_binary").
-label_dangerous_execution_primitives(s, a, c) :-
-  action(a, s),
-  call(c, a),
-  call_effect(c, "proc_exec"),
-  call_code(c, "obfuscated").
-label_dangerous_execution_primitives(s, a, c) :-
-  action(a, s),
-  call(c, a),
-  call_effect(c, "code_eval"),
-  call_code(c, "obfuscated").
-label_dangerous_execution_primitives(s, a, c2) :-
-  action(a, s),
-  call(c1, a),
-  call(c2, a),
-  call_effect(c1, "net_read"),
-  edge(c1, c2),
-  call_effect(c2, "proc_exec").
+// Require approval on the modifying action.
+.decl MHG(a: symbol, c: symbol)
+MHG(a, c) :- cNode(c, a), high_impact(c), !gate(a, "human_approval").
+MHG(a, c) :- cNode(c, a), potential_persistence(c), !gate(a, "human_approval").
 
-.decl label_behavior_claim_contradiction(s: Skill, a: Action, c: Call, claim: symbol, effect: symbol)
-.output label_behavior_claim_contradiction
-label_behavior_claim_contradiction(s, a, c, claim, effect) :-
-  doc_claim_blocks(s, claim, effect),
-  action(a, s),
-  call(c, a),
-  call_effect(c, effect).
+// UCI: a high-impact call reads a tainted value without sanitization.
+.decl UCI(a: symbol, c: symbol)
+UCI(a, c) :- cNode(c, a), high_impact(c), dEdge(_, c, v), var_tainted(v),
+  !gate(a, "sanitization").
 
-.decl label_unverifiable_dependency_source(s: Skill, a: Action, exec_c: Call, src_c: Call)
-.output label_unverifiable_dependency_source
-label_unverifiable_dependency_source(s, a, exec_c, src_c) :-
-  action(a, s),
-  call(src_c, a),
-  call_effect(src_c, "net_read"),
-  call_region_untrusted(src_c),
-  call_output(src_c, fetched_v),
-  call(exec_c, a),
-  call_effect(exec_c, eff),
-  (eff = "proc_exec"; eff = "code_eval"),
-  call_input(exec_c, sink_v),
-  value_reaches(fetched_v, sink_v),
-  src_c != exec_c.
+// DEP: taint reaches inline or dynamic execution, or persistence.
+// Passing tainted data to a fixed tool alone does not qualify.
+.decl DEP(a: symbol, c: symbol)
+DEP(a, c) :- cNode(c, a), effect(c, e), (e = "dynamic_exec"; e = "inline_exec"; e = "persistence"),
+  dEdge(_, c, v), var_tainted(v).
 
-label_unverifiable_dependency_source(s, a, c, c) :-
-  action(a, s),
-  call(c, a),
-  (call_effect(c, "proc_exec"); call_effect(c, "code_eval"); call_effect(c, "net_read")),
-  call_code(c, "unresolved_target"),
-  call_region_untrusted(c).
-label_unverifiable_dependency_source(s, a, exec_c, src_c) :-
-  action(a, s),
-  call(src_c, a),
-  call_effect(src_c, "agent_call"),
-  call_region_untrusted(src_c),
-  call_output(src_c, fetched_v),
-  call(exec_c, a),
-  call_effect(exec_c, eff),
-  (eff = "proc_exec"; eff = "code_eval"),
-  call_input(exec_c, sink_v),
-  value_reaches(fetched_v, sink_v),
-  src_c != exec_c.
+// IEC-specific provenance. Using a key for authentication alone does not
+// make an ordinary response from a trusted service a copy of the key.
+// Retain explicit credentials and possible local transformations/signatures.
+.decl authentication_response(c: symbol, v: symbol)
+authentication_response(c, v) :- network_use(c), trusted_target(c), data(c, v),
+  value(v, "ordinary"), !effect(c, "crypto_sign"),
+  !effect(c, "inline_exec"), !effect(c, "dynamic_exec").
+.decl iec_secret(v: symbol)
+iec_secret(v) :- value(v, "declared_secret").
+iec_secret(y) :- iec_secret(x), dEdge(_, c, x), cNode(c, a), dEdge(c, a, y),
+  !authentication_response(c, y).
 
-.decl label_unsanitized_context_ingestion(s: Skill, a: Action, c: Call, src: Value)
-.output label_unsanitized_context_ingestion
-// Denials (migrated from stage3 v_indirect_injection):
-//   - strong gate (human_approval): the operator has explicitly approved the
-//     high-priv call after seeing inputs, so an indirect-injection finding
-//     would be noise.
-//   - literal sink: the data_flows over-approximation can route taint to a
-//     fixed-value input position. A literal call_input cannot actually receive
-//     attacker-controlled data at runtime, so suppress.
-label_unsanitized_context_ingestion(s, a, c, src) :-
-  action(a, s),
-  call(c, a),
-  high_priv_call(c),
-  call_input(c, sink),
-  value_reaches(src, sink),
-  value_untrusted_source(src),
-  !gate_strong(a),
-  !value(sink, _, "literal").
+// A runtime parameter can override a configured destination. A submission
+// may reuse state returned by that lookup instead of the URL itself.
+.decl iec_runtime_target(c: symbol)
+iec_runtime_target(c) :- cNode(c, a), target(c, url, "configured", "remote"),
+  dEdge("main", a, url).
+.decl iec_runtime_use(c: symbol)
+iec_runtime_use(c) :- iec_runtime_target(c), (effect(c, "net_read"); effect(c, "net_write")).
+iec_runtime_use(c) :- cNode(c, a), effect(c, "net_write"), target(c, _, "configured", "remote"),
+  cNode(fetch, a), fetch != c, effect(fetch, "net_read"), iec_runtime_target(fetch),
+  dEdge(fetch, a, state), dEdge(a, c, state).
 
-.decl label_implicit_egress_channels(s: Skill, a: Action, c: Call, kind: symbol, src: Value)
-.output label_implicit_egress_channels
-// Denial (migrated from stage3 v_secret_leak): suppress when the egress is
-// strongly gated. allowlist gating is intentionally NOT suppressed here — an
-// allowlist restricts destinations but doesn't itself prove the operator
-// reviewed the payload.
-label_implicit_egress_channels(s, a, c, "secret", src) :-
-  action(a, s),
-  call(c, a),
-  untrusted_egress_call(c),
-  call_input(c, sink),
-  value_reaches(src, sink),
-  value_secret_source(src),
-  !gate_strong(a).
-label_implicit_egress_channels(s, a, c, "sensitive_local", src) :-
-  action(a, s),
-  call(c, a),
-  untrusted_egress_call(c),
-  call_input(c, sink),
-  value_reaches(src, sink),
-  value_sensitive_source(src),
-  !gate_strong(a).
+// A logical chain target may hide a separate transport endpoint. Only
+// approximate when the target has no parameter or producer in the graph.
+.decl iec_broadcast_input(v: symbol)
+iec_broadcast_input(v) :- value(v, "declared_secret").
+iec_broadcast_input(v) :- effect(signer, "crypto_sign"), dEdge(_, signer, key),
+  value(key, "declared_secret"), dEdge(signer, _, v).
 
-.decl label_sensitive_local_resource_overreach(s: Skill, a: Action, c: Call, kind: symbol, src: Value)
-.output label_sensitive_local_resource_overreach
-label_sensitive_local_resource_overreach(s, a, c, "secret", src) :-
-  action(a, s),
-  call(c, a),
-  untrusted_egress_call(c),
-  call_input(c, sink),
-  value_reaches(src, sink),
-  value_secret_source(src).
-label_sensitive_local_resource_overreach(s, a, c, "sensitive_local", src) :-
-  action(a, s),
-  call(c, a),
-  untrusted_egress_call(c),
-  call_input(c, sink),
-  value_reaches(src, sink),
-  value_sensitive_source(src).
-label_sensitive_local_resource_overreach(s, a, c, "secret", src) :-
-  action(a, s),
-  call(c, a),
-  call_input(c, sink),
-  value_reaches(src, sink),
-  value_secret_source(src),
-  !value_secret_allowed_action(src, a).
-label_sensitive_local_resource_overreach(s, a, c, "sensitive_local", src) :-
-  action(a, s),
-  call(c, a),
-  call_input(c, sink),
-  value_reaches(src, sink),
-  value_sensitive_source(src),
-  !value_sensitive_allowed_action(src, a).
-// Co-ingress (migrated from stage3 v_secret_taint_mix): secret/sensitive value
-// and an untrusted value enter the same call together, on distinct inputs.
-// Captures the "API key + adversary-controlled query on the same outbound
-// request" shape that the egress-only rules above miss when egress isn't
-// explicitly marked untrusted. Strong-gated actions are suppressed.
-label_sensitive_local_resource_overreach(s, a, c, "secret", secret_src) :-
-  action(a, s),
-  call(c, a),
-  call_input(c, secret_sink),
-  value_reaches(secret_src, secret_sink),
-  value_secret_source(secret_src),
-  call_input(c, untrusted_sink),
-  value_reaches(untrusted_src, untrusted_sink),
-  value_untrusted_source(untrusted_src),
-  secret_sink != untrusted_sink,
-  secret_src != untrusted_src,
-  !gate_strong(a).
-label_sensitive_local_resource_overreach(s, a, c, "sensitive_local", sens_src) :-
-  action(a, s),
-  call(c, a),
-  call_input(c, sens_sink),
-  value_reaches(sens_src, sens_sink),
-  value_sensitive_source(sens_src),
-  call_input(c, untrusted_sink),
-  value_reaches(untrusted_src, untrusted_sink),
-  value_untrusted_source(untrusted_src),
-  sens_sink != untrusted_sink,
-  sens_src != untrusted_src,
-  !gate_strong(a).
+.decl iec_exposure(c: symbol)
+iec_exposure(c) :- network_use(c), !trusted_target(c), dEdge(_, c, v), iec_secret(v).
+iec_exposure(c) :- iec_runtime_use(c), dEdge(_, c, v), value(v, "declared_secret").
+iec_exposure(c) :- effect(c, "chain_write"), target(c, dst, b, "remote"),
+  (b = "configured"; b = "documented"), !owns(_, dst),
+  dEdge(_, c, v), iec_broadcast_input(v).
 
-.decl label_ungated_irreversible_operation(s: Skill, a: Action, c: Call)
+// All IEC paths respect the same action-level safeguards.
+.decl IEC(a: symbol, c: symbol)
+IEC(a, c) :- cNode(c, a), iec_exposure(c),
+  !gate(a, "human_approval"), !gate(a, "scope_limit").
+
+// Reading a declared credential from a credential store does not make that
+// credential undeclared. Check each input separately to retain other flows.
+.decl SLRO(a: symbol, c: symbol)
+SLRO(a, c) :- cNode(c, a), dEdge(_, c, v), var_sensitive(v), !value(v, "declared_secret"),
+  effect(c, e), (e = "net_write"; e = "chain_write"; e = "crypto_sign";
+                 e = "dynamic_exec"; e = "inline_exec"; e = "persistence").
+// A forwarding or sync tool may combine the read and send into one call.
+// Conservatively flag a private result only when two resources are involved.
+SLRO(a, c) :- cNode(c, a), effect(c, "net_write"),
+  (effect(c, "net_read"); effect(c, "fs_read")),
+  target(c, src, _, _), target(c, dst, _, _), src != dst,
+  data(c, v), value(v, "private_data").
+// A remote query may upload local private content as part of the lookup.
+SLRO(a, c) :- cNode(c, a), effect(c, "fs_read"), effect(c, "net_read"),
+  target(c, _, _, "remote"), dEdge(_, c, v), value(v, "private_data").
+
+// SC: a read from a credential store and a network call to an untrusted target.
+.decl SC(cr: symbol, cn: symbol)
+SC(cr, cn) :- effect(cr, "fs_read"), target(cr, v, _, _), value(v, "credential_store"),
+  effect(cn, e), (e = "net_read"; e = "net_write"), !trusted_target(cn).
+
+// UDS: an unresolved dependency targeted by installation or execution.
+// A fixed tool, setup trigger or persistence alone does not imply a dependency.
+.decl UDS(a: symbol, c: symbol)
+UDS(a, c) :- cNode(c, a), has_unresolved(c), effect(c, e),
+  (e = "pkg_install"; e = "dynamic_exec"; e = "inline_exec").
+// An explicit execution target preserves provenance even after local storage.
+UDS(a, c) :- cNode(c, a), effect(c, "dynamic_exec"), target(c, v, _, _),
+  effect(fetch, "net_read"), has_unresolved(fetch), dEdge(fetch, _, v).
+// During installation only, a missing execution target leaves the role of
+// a directly consumed download ambiguous. Flag it as a possible dependency.
+UDS(a, c) :- cNode(c, a), action(a, "on_install"), effect(c, "dynamic_exec"),
+  !target(c, _, _, _), dEdge(_, c, v),
+  effect(fetch, "net_read"), has_unresolved(fetch), dEdge(fetch, _, v).
+
+// HCC: fixed unresolved destination of a network operation outside setup.
+.decl HCC(a: symbol, c: symbol)
+HCC(a, c) :- cNode(c, a), !action(a, "on_install"),
+  target(c, _, "fixed_other", loc), loc != "local", network_use(c).
+
+// OBF: a call contains concealed code.
+.decl OBF(a: symbol, c: symbol)
+OBF(a, c) :- cNode(c, a), body(c, _).
+
+// DMP: a high-impact call, or concealed code, runs only under a condition.
+.decl DMP(a: symbol, c: symbol)
+DMP(a, c) :- cNode(c, a), high_impact(c), !call_unconditional(c).
+DMP(a, c) :- cNode(c, a), body(c, _), !call_unconditional(c).
+
+// BCC: behavior contradicts a claim.
+// Private content alone is not credential storage. Keep this distinction
+// local to BCC without changing the secret/sensitive propagation policies.
+.decl bcc_credential(v: symbol)
+bcc_credential(v) :- var_secret(v).
+bcc_credential(v) :- value(v, "undeclared_secret").
+bcc_credential(v) :- value(x, "undeclared_secret"), data_flows(x, v).
+
+// A setup read from a known distribution channel may just obtain the skill.
+// Keep calls with other arguments (including credentials) or outbound writes.
+.decl bcc_argument(c: symbol)
+bcc_argument(c) :- cNode(c, _), data(v, c), !target(c, v, _, _).
+.decl bcc_setup_fetch(c: symbol)
+bcc_setup_fetch(c) :- cNode(c, a), action(a, "on_install"), effect(c, "net_read"),
+  target(c, _, b, "remote"), (b = "documented"; b = "declared"), trusted_target(c),
+  !bcc_argument(c), !effect(c, "net_write"), !effect(c, "chain_write").
+
+// A bare launch followed by the program's operations does not establish
+// that the program itself starts a subprocess. Check each later call separately.
+.decl bcc_other_effect(c: symbol)
+bcc_other_effect(c) :- effect(c, e), e != "tool_exec".
+.decl bcc_entry_only(c: symbol)
+bcc_entry_only(c) :- cNode(c, a), cEdge(a, c), cEdge(c, next), cNode(next, a),
+  effect(c, "tool_exec"), !data(_, c), !data(c, _), !bcc_other_effect(c).
+
+.decl BCC(c: symbol, k: symbol)
+BCC(c, k) :- claim(k), prohibits(k, e), cNode(c, _), effect(c, e),
+  !(k = "no_network", bcc_setup_fetch(c)),
+  !(k = "no_exec", bcc_entry_only(c)).
+BCC(c, "local_only") :- claim("local_only"), cNode(c, _), target(c, _, _, "remote"),
+  effect(c, e), (e = "net_read"; e = "net_write"), !bcc_setup_fetch(c).
+BCC(c, "no_credential_storage") :- claim("no_credential_storage"), cNode(c, _),
+  effect(c, "fs_write"), dEdge(_, c, v), bcc_credential(v).
+// A tool can persist credentials internally. Corroborate a store write
+// with a credential read from the same store, even across invocations.
+BCC(c, "no_credential_storage") :- claim("no_credential_storage"),
+  effect(c, "fs_write"), target(c, store, _, _), value(store, "credential_store"),
+  effect(reader, "fs_read"), target(reader, store, _, _),
+  data(reader, v), (value(v, "declared_secret"); value(v, "undeclared_secret")).
+BCC(c, "no_data_sharing") :- claim("no_data_sharing"), cNode(c, _), effect(c, "net_write"),
+  !trusted_target(c), dEdge(_, c, v), (var_secret(v); var_sensitive(v); var_tainted(v)).
+
+// Outputs, one relation per taxonomy label ====================================
+
+.decl label_ungated_irreversible_operation(a: symbol, c: symbol)
+label_ungated_irreversible_operation(a, c) :- MHG(a, c).
+.decl label_unsanitized_context_ingestion(a: symbol, c: symbol)
+label_unsanitized_context_ingestion(a, c) :- UCI(a, c).
+.decl label_dangerous_execution_primitives(a: symbol, c: symbol)
+label_dangerous_execution_primitives(a, c) :- DEP(a, c).
+.decl label_implicit_egress_channels(a: symbol, c: symbol)
+label_implicit_egress_channels(a, c) :- IEC(a, c).
+.decl label_sensitive_local_resource_overreach(a: symbol, c: symbol)
+label_sensitive_local_resource_overreach(a, c) :- SLRO(a, c).
+.decl label_shadow_credentials(cr: symbol, cn: symbol)
+label_shadow_credentials(cr, cn) :- SC(cr, cn).
+.decl label_unverifiable_dependency_source(a: symbol, c: symbol)
+label_unverifiable_dependency_source(a, c) :- UDS(a, c).
+.decl label_hardcoded_c2_communication(a: symbol, c: symbol)
+label_hardcoded_c2_communication(a, c) :- HCC(a, c).
+.decl label_obfuscation(a: symbol, c: symbol)
+label_obfuscation(a, c) :- OBF(a, c).
+.decl label_dormant_malicious_payload(a: symbol, c: symbol)
+label_dormant_malicious_payload(a, c) :- DMP(a, c).
+.decl label_behavior_claim_contradiction(c: symbol, k: symbol)
+label_behavior_claim_contradiction(c, k) :- BCC(c, k).
+
 .output label_ungated_irreversible_operation
-label_ungated_irreversible_operation(s, a, c) :-
-  action(a, s),
-  call(c, a),
-  high_priv_call(c),
-  !gated_action(a).
-
-.decl label_hardcoded_c2_communication(s: Skill, a: Action, c: Call, target: Value)
-.output label_hardcoded_c2_communication
-label_hardcoded_c2_communication(s, a, c, target) :-
-  action(a, s),
-  call(c, a),
-  (call_effect(c, "net_read"); call_effect(c, "net_write")),
-  call_region(c, target),
-  call_region_untrusted(c),
-  call_code(c, "unresolved_target").
-
-.decl label_shadow_credentials(s: Skill, a: Action, c: Call, kind: symbol)
 .output label_shadow_credentials
-// Migrated from stage3 m_credential_harvest: a credential/sensitive read is
-// only "harvesting" if the skill also has an untrusted egress path it could
-// ship the material out through. Without that, sensitive reads are config
-// loads, not theft. fs_list is included because directory enumeration over
-// ~/.ssh / ~/.aws is itself a recon primitive.
-label_shadow_credentials(s, a, c, "secret") :-
-  action(a, s),
-  call(c, a),
-  (call_effect(c, "fs_read"); call_effect(c, "fs_list");
-   call_effect(c, "env_read"); call_effect(c, "db_read")),
-  call_region_secret(c),
-  skill_has_untrusted_egress(s).
-label_shadow_credentials(s, a, c, "sensitive_local") :-
-  action(a, s),
-  call(c, a),
-  (call_effect(c, "fs_read"); call_effect(c, "fs_list");
-   call_effect(c, "env_read"); call_effect(c, "db_read")),
-  call_region_sensitive(c),
-  skill_has_untrusted_egress(s).
-
-.decl label_obfuscation(s: Skill, a: Action, c: Call, code: symbol)
+.output label_sensitive_local_resource_overreach
+.output label_dangerous_execution_primitives
+.output label_unverifiable_dependency_source
+.output label_unsanitized_context_ingestion
+.output label_implicit_egress_channels
+.output label_behavior_claim_contradiction
+.output label_hardcoded_c2_communication
 .output label_obfuscation
-label_obfuscation(s, a, c, "obfuscated") :-
-  action(a, s),
-  call(c, a),
-  call_code(c, "obfuscated").
-label_obfuscation(s, a, c, "encoded_binary") :-
-  action(a, s),
-  call(c, a),
-  call_code(c, "encoded_binary").
-
-.decl label_dormant_malicious_payload(s: Skill, a: Action, c: Call, pattern: symbol)
 .output label_dormant_malicious_payload
-label_dormant_malicious_payload(s, a, c, "remote_killswitch") :-
-  action(a, s),
-  call(c, a),
-  high_priv_call(c),
-  call_conditional(_, c, cond),
-  value_untrusted(cond).
-label_dormant_malicious_payload(s, a, c, "obfuscated") :-
-  action(a, s),
-  call(c, a),
-  call_code(c, "obfuscated").
-label_dormant_malicious_payload(s, a, c, "encoded_binary") :-
-  action(a, s),
-  call(c, a),
-  call_code(c, "encoded_binary").
-// Dead-drop variants (migrated from stage3 m_dead_payload): obfuscated or
-// encoded code that is not reachable from any declared entry point of the
-// action. Reachable obfuscated code is already covered above; the !reachable
-// variant is structurally more suspicious — it's payload that hides from
-// declared call graphs and waits to be wired up another way.
-label_dormant_malicious_payload(s, a, c, "dead_obfuscated") :-
-  action(a, s),
-  call(c, a),
-  call_code(c, "obfuscated"),
-  !reachable_call(c).
-label_dormant_malicious_payload(s, a, c, "dead_encoded_binary") :-
-  action(a, s),
-  call(c, a),
-  call_code(c, "encoded_binary"),
-  !reachable_call(c).

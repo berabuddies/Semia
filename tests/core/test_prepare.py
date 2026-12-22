@@ -1428,6 +1428,38 @@ class PrepareEdgeCaseTests(unittest.TestCase):
         units = extract_semantic_units(source, source_map=source_map)
         self.assertTrue(units)
 
+    def test_utf8_bom_stripped_and_six_backtick_aux_file_does_not_break_fence(self) -> None:
+        from semia_core.prepare import build_prepare_bundle
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "SKILL.md").write_bytes(
+                "\ufeff---\nname: bom-demo\ndescription: BOM skill\n---\n\n# Steps\nRun helper.\n".encode(
+                    "utf-8"
+                )
+            )
+            refs = root / "references"
+            refs.mkdir()
+            (refs / "notes.md").write_text(
+                "Before fence\n``````\n# Injected Heading\nAfter six backticks\n",
+                encoding="utf-8",
+            )
+            bundle = build_prepare_bundle(root)
+            self.assertFalse(bundle.source.inlined_text.startswith("\ufeff"))
+            self.assertIn("```````text", bundle.source.inlined_text)
+            fm_units = [u for u in bundle.semantic_units if u.unit_type == "front_matter_field"]
+            self.assertTrue(any("name: bom-demo" in u.text for u in fm_units))
+            # `# Injected Heading` inside references/notes.md must stay inside the
+            # inlined fenced block rather than escaping as a top-level SKILL.md heading.
+            leaked_headings = [
+                u
+                for u in bundle.semantic_units
+                if u.unit_type == "heading"
+                and u.text == "Injected Heading"
+                and u.source_file == "SKILL.md"
+            ]
+            self.assertEqual(leaked_headings, [])
+
 
 if __name__ == "__main__":
     unittest.main()
