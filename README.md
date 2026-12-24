@@ -37,13 +37,14 @@ hundreds of real-world skills from public registries and official ecosystems.
 
 - **Beats existing scanners and raw LLM judges on real skills**: Across **541
   real-world OpenClaw skills**, Semia reaches **81.1% F1** (83.0% precision,
-  79.4% recall) — outperforming **SkillSpector** (62.1% F1), **VirusTotal**
-  (49.0%), **ClawScan** (34.4%), **SkillScan** (32.0%), and **SkillSieve**
+  79.4% recall) — outperforming **SkillScan** (62.1% F1), **SkillSpector**
+  (56.9%), **ClawScan** (55.2%), **SkillSieve** (37.6%), and **VirusTotal**
   (22.9%), and beating **raw LLM-as-a-judge** using the exact same model
   (66.9% F1) by **+14.2 points**.
 - **Consistent across official & community ecosystems**: Across **100 skills**
   sampled from **Anthropic**, **OpenAI**, **Hugging Face**, **ComposioHQ**, and
-  **Vercel (`skills.sh`)**, Semia achieves **82.2% F1** (87.8% precision).
+  **Vercel (`skills.sh`)**, Semia achieves **82.2% F1** (76.8% precision,
+  88.3% recall).
 - **17 maintainer-confirmed zero-days**: Caught 17 previously unreported
   critical issues in live public registries — including silent credential
   exfiltration, hidden `launchd`/cron persistence, remote code execution from
@@ -67,7 +68,7 @@ hundreds of real-world skills from public registries and official ecosystems.
   - Static instructions and the skill text are ordered for **automatic prompt
     caching** on both OpenAI and Anthropic, so refinement rounds reuse cached
     input tokens instead of re-paying full input rates.
-  - Across the 541-skill benchmark, full API scans averaged **~\$0.13–\$0.35
+  - Across the 541-skill benchmark, full API scans averaged **~\$0.13–\$0.38
     per skill** (~35–60s per skill on frontier models, and on the lower end
     with fast tiers like `gpt-6.2-sol`, `claude-sonnet-5-6`, or `deepseek-v4`).
 - **Re-run detectors & export reports for free**: Once `synthesized_facts.dl`
